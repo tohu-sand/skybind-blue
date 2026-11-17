@@ -1,6 +1,7 @@
 import { Agent, RichText } from '@atproto/api'
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -12,6 +13,7 @@ import type { StrongRef } from '../../shared/comicRecord'
 import ManageGearLink from '../components/ManageGearLink'
 import StatusScreen from '../components/StatusScreen'
 import { useBskyAuth } from '../hooks/useBskyAuth'
+import useDocumentTitle from '../hooks/useDocumentTitle'
 import useWakeLock from '../hooks/useWakeLock'
 import { compressForBluesky } from '../utils/blueskyImage'
 import { toBskyPostUrl } from '../utils/mangaReader'
@@ -304,20 +306,26 @@ const TitleInput = ({
   value: string
   onChange: (value: string) => void
   disabled?: boolean
-}) => (
-  <div>
-    <div className="text-sm font-semibold text-ink/80">作品タイトル（任意）</div>
-    <input
-      type="text"
-      value={value}
-      maxLength={MAX_TITLE_LENGTH}
-      disabled={disabled}
-      onChange={(event) => onChange(event.target.value)}
-      placeholder="未入力でも作成できます"
-      className="mt-2 w-full rounded-2xl border border-ink/10 bg-paper/80 px-4 py-3 text-sm shadow-sm focus:border-ink/40 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-    />
-  </div>
-)
+}) => {
+  const id = useId()
+  return (
+    <div>
+      <label htmlFor={id} className="block text-sm font-semibold text-ink/80">
+        作品タイトル（任意）
+      </label>
+      <input
+        id={id}
+        type="text"
+        value={value}
+        maxLength={MAX_TITLE_LENGTH}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder="未入力でも作成できます"
+        className="mt-2 w-full rounded-2xl border border-ink/10 bg-paper/80 px-4 py-3 text-sm shadow-sm focus:border-ink/40 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+      />
+    </div>
+  )
+}
 
 const StartSidePicker = ({
   value,
@@ -327,31 +335,35 @@ const StartSidePicker = ({
   value: StartSide
   onChange: (value: StartSide) => void
   disabled?: boolean
-}) => (
-  <div>
-    <div className="text-sm font-semibold text-ink/80">1ページ目の位置</div>
-    <div className="mt-2 flex gap-2">
-      {([
-        ['left', '左ページから'],
-        ['right', '右ページから'],
-      ] as const).map(([side, label]) => (
-        <button
-          key={side}
-          type="button"
-          disabled={disabled}
-          onClick={() => onChange(side)}
-          className={`rounded-full px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.25em] transition disabled:cursor-not-allowed disabled:opacity-50 ${
-            value === side
-              ? 'bg-ink text-paper'
-              : 'border border-ink/10 bg-paper/70 text-ink/70'
-          }`}
-        >
-          {label}
-        </button>
-      ))}
+}) => {
+  const labelId = useId()
+  return (
+    <div>
+      <div id={labelId} className="text-sm font-semibold text-ink/80">1ページ目の位置</div>
+      <div role="group" aria-labelledby={labelId} className="mt-2 flex gap-2">
+        {([
+          ['left', '左ページから'],
+          ['right', '右ページから'],
+        ] as const).map(([side, label]) => (
+          <button
+            key={side}
+            type="button"
+            disabled={disabled}
+            aria-pressed={value === side}
+            onClick={() => onChange(side)}
+            className={`rounded-full px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.25em] transition disabled:cursor-not-allowed disabled:opacity-50 ${
+              value === side
+                ? 'bg-ink text-paper'
+                : 'border border-ink/10 bg-paper/70 text-ink/70'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
     </div>
-  </div>
-)
+  )
+}
 
 const PostSplitPicker = ({
   value,
@@ -362,11 +374,12 @@ const PostSplitPicker = ({
   onChange: (value: PostSplit) => void
   disabled?: boolean
 }) => {
+  const labelId = useId()
   const [helpOpen, setHelpOpen] = useState(false)
   return (
     <div>
       <div className="flex items-center gap-2">
-        <div className="text-sm font-semibold text-ink/80">先頭ポストの画像</div>
+        <div id={labelId} className="text-sm font-semibold text-ink/80">先頭ポストの画像</div>
         <button
           type="button"
           onClick={() => setHelpOpen((prev) => !prev)}
@@ -384,7 +397,7 @@ const PostSplitPicker = ({
           5枚以上が入ったポストはBlueskyでカルーセル表示になります。
         </div>
       ) : null}
-      <div className="mt-2 flex gap-2">
+      <div role="group" aria-labelledby={labelId} className="mt-2 flex gap-2">
         {([
           ['cover', '1枚にする'],
           ['flat', '複数枚にする'],
@@ -393,6 +406,7 @@ const PostSplitPicker = ({
             key={split}
             type="button"
             disabled={disabled}
+            aria-pressed={value === split}
             onClick={() => onChange(split)}
             className={`rounded-full px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.25em] transition disabled:cursor-not-allowed disabled:opacity-50 ${
               value === split
@@ -416,34 +430,38 @@ const ContentRatingPicker = ({
   value: ContentRating
   onChange: (value: ContentRating) => void
   disabled?: boolean
-}) => (
-  <div>
-    <div className="text-sm font-semibold text-ink/80">内容区分</div>
-    <div className="mt-2 flex gap-2">
-      {([
-        ['all', '全年齢'],
-        ['r18', '成人向け'],
-      ] as const).map(([rating, label]) => (
-        <button
-          key={rating}
-          type="button"
-          disabled={disabled}
-          onClick={() => onChange(rating)}
-          className={`rounded-full px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.25em] transition disabled:cursor-not-allowed disabled:opacity-50 ${
-            value === rating
-              ? 'bg-ink text-paper'
-              : 'border border-ink/10 bg-paper/70 text-ink/70'
-          }`}
-        >
-          {label}
-        </button>
-      ))}
+}) => {
+  const labelId = useId()
+  return (
+    <div>
+      <div id={labelId} className="text-sm font-semibold text-ink/80">内容区分</div>
+      <div role="group" aria-labelledby={labelId} className="mt-2 flex gap-2">
+        {([
+          ['all', '全年齢'],
+          ['r18', '成人向け'],
+        ] as const).map(([rating, label]) => (
+          <button
+            key={rating}
+            type="button"
+            disabled={disabled}
+            aria-pressed={value === rating}
+            onClick={() => onChange(rating)}
+            className={`rounded-full px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.25em] transition disabled:cursor-not-allowed disabled:opacity-50 ${
+              value === rating
+                ? 'bg-ink text-paper'
+                : 'border border-ink/10 bg-paper/70 text-ink/70'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="mt-2 text-[11px] text-ink/50">
+        R-18はBlueskyの成人向けラベル(porn)を付けて投稿します。
+      </div>
     </div>
-    <div className="mt-2 text-[11px] text-ink/50">
-      R-18はBlueskyの成人向けラベル(porn)を付けて投稿します。
-    </div>
-  </div>
-)
+  )
+}
 
 export default function CreateLink() {
   const { session, profile, status, error, signOut } = useBskyAuth()
@@ -484,6 +502,11 @@ export default function CreateLink() {
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [uploadStatus, setUploadStatus] = useState<string | null>(null)
   const [embedOpen, setEmbedOpen] = useState(false)
+  const modeLabelId = useId()
+  const uploadTextId = useId()
+  const uploadTextCountId = useId()
+
+  useDocumentTitle('リンク作成')
 
   const rawHandle = profile?.handle?.toLowerCase()
   const handleLabel = rawHandle
@@ -1256,7 +1279,7 @@ export default function CreateLink() {
             <span className="flex items-center gap-2 text-[11px] tracking-[0.2em] text-ink/45">
               <span className="min-w-[3.5rem] text-right">{embedOpen ? '閉じる' : '開く'}</span>
               <span
-                className={`inline-flex h-4 w-4 items-center justify-center transition-transform duration-200 ${
+                className={`inline-flex h-4 w-4 items-center justify-center transition-transform duration-200 motion-reduce:transition-none ${
                   embedOpen ? 'rotate-180' : ''
                 }`}
                 aria-hidden="true"
@@ -1338,7 +1361,7 @@ export default function CreateLink() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center px-6 py-12">
+    <main className="flex min-h-screen items-center justify-center px-6 py-12">
       <div className="w-full max-w-xl animate-soft-in rounded-3xl border border-ink/10 bg-white/70 p-8 shadow-frame backdrop-blur-sm">
         <div className="flex items-center gap-2 text-[11px] uppercase tracking-[0.4em] text-ink/50">
           <button
@@ -1370,8 +1393,14 @@ export default function CreateLink() {
         </div>
 
         <div className="mt-6">
-          <div className="text-sm font-semibold text-ink/80">漫画は？</div>
-          <div className="mt-2 flex flex-wrap gap-2">
+          <div id={modeLabelId} className="text-sm font-semibold text-ink/80">
+            漫画は？
+          </div>
+          <div
+            role="group"
+            aria-labelledby={modeLabelId}
+            className="mt-2 flex flex-wrap gap-2"
+          >
             {([
               ['link', 'ポスト済み！'],
               ['upload', 'これからポスト！'],
@@ -1380,6 +1409,7 @@ export default function CreateLink() {
                 key={value}
                 type="button"
                 disabled={uploading}
+                aria-pressed={mode === value}
                 onClick={() => setMode(value)}
                 className={`rounded-full px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.25em] transition disabled:cursor-not-allowed disabled:opacity-50 ${
                   mode === value
@@ -1540,6 +1570,8 @@ export default function CreateLink() {
                       multiple
                       disabled={uploading}
                       onChange={handleFileChange}
+                      // Opened by the button; not a Tab stop.
+                      tabIndex={-1}
                       className="sr-only"
                     />
                     <span className="text-[11px] text-ink/45">
@@ -1603,7 +1635,7 @@ export default function CreateLink() {
                                         onClick={() => handleRemoveFile(item.file)}
                                         aria-label={`${item.file.name}を選択から外す`}
                                         title="この画像を外す"
-                                        className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-ink/75 text-sm leading-none text-paper shadow-sm transition hover:bg-ink focus:outline-none focus:ring-2 focus:ring-paper disabled:cursor-not-allowed disabled:opacity-40 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
+                                        className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-ink/75 text-sm leading-none text-paper shadow-sm transition hover:bg-ink focus:outline-none focus:ring-2 focus:ring-paper disabled:cursor-not-allowed disabled:opacity-40 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
                                       >
                                         <span aria-hidden="true">×</span>
                                       </button>
@@ -1682,18 +1714,22 @@ export default function CreateLink() {
               </div>
               <div>
                 <div className="flex items-center justify-between gap-3">
-                  <div className="text-sm font-semibold text-ink/80">ポスト1の本文</div>
+                  <label htmlFor={uploadTextId} className="text-sm font-semibold text-ink/80">
+                    ポスト1の本文
+                  </label>
                   <div
+                    id={uploadTextCountId}
                     className={`text-[11px] tabular-nums ${
                       postTextLength > 300 ? 'font-semibold text-accent' : 'text-ink/45'
                     }`}
-                    aria-live="polite"
                   >
                     {postTextLength} / 300文字
                   </div>
                 </div>
                 <div className="mt-2 rounded-2xl border border-ink/10 bg-paper/80 px-4 py-3 text-sm shadow-sm focus-within:border-ink/40">
                   <textarea
+                    id={uploadTextId}
+                    aria-describedby={uploadTextCountId}
                     ref={uploadTextRef}
                     value={uploadText}
                     onChange={handleUploadTextChange}
@@ -1752,6 +1788,6 @@ export default function CreateLink() {
           </div>
         )}
       </div>
-    </div>
+    </main>
   )
 }

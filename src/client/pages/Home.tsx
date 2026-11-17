@@ -22,9 +22,9 @@ export default function Home() {
       showBrand={false}
       title={
         <div className="text-center">
-          <div className="text-4xl font-semibold tracking-[0.18em] text-ink">
+          <h1 className="text-4xl font-semibold tracking-[0.18em] text-ink">
             SKYBIND
-          </div>
+          </h1>
           <div className="mt-2 text-[11px] uppercase tracking-[0.4em] text-ink/50">
             bluesky comic reader
           </div>

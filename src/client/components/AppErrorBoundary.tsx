@@ -53,7 +53,7 @@ export default class AppErrorBoundary extends Component<
       return this.props.children
     }
     return (
-      <div className="flex min-h-screen items-center justify-center px-6 py-12">
+      <main className="flex min-h-screen items-center justify-center px-6 py-12">
         <div className="w-full max-w-md rounded-3xl border border-ink/10 bg-white/70 p-8 text-center shadow-frame backdrop-blur-sm">
           <div className="text-[11px] uppercase tracking-[0.4em] text-ink/50">
             SkyBind
@@ -69,7 +69,7 @@ export default class AppErrorBoundary extends Component<
             再読み込み
           </button>
         </div>
-      </div>
+      </main>
     )
   }
 }

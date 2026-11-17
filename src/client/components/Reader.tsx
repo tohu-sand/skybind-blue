@@ -37,6 +37,9 @@ type ReaderProps = {
 const clamp = (value: number, min: number, max: number) =>
   Math.min(Math.max(value, min), max)
 
+// React 18 needs the string form; React 19 expects a boolean.
+const INERT = { inert: '' } as Record<string, string>
+
 export default function Reader({
   pages,
   startOnLeft = false,
@@ -46,6 +49,7 @@ export default function Reader({
   showPageIndicator = true,
 }: ReaderProps) {
   const isLandscape = useMediaQuery('(orientation: landscape)')
+  const reduceMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
   const isSpread =
     layout === 'spread' ? true : layout === 'single' ? false : isLandscape
   const [index, setIndex] = useState(0)
@@ -215,7 +219,7 @@ export default function Reader({
       return
     }
     const width = containerRef.current?.getBoundingClientRect().width
-    if (animate && !isSpread && width) {
+    if (animate && !reduceMotion && !isSpread && width) {
       setSwipeOffset(direction * width)
       setIsAnimating(true)
       animationTimerRef.current = setTimeout(() => {
@@ -225,9 +229,11 @@ export default function Reader({
         setIsAnimating(false)
       }, 200)
     } else {
+      // A drag may have left the page partly moved.
+      setSwipeOffset(0)
       setIndex((prev) => clamp(prev + direction * pageStep, 0, maxIndex))
     }
-  }, [index, isSpread, maxIndex, pageStep])
+  }, [index, isSpread, maxIndex, pageStep, reduceMotion])
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -422,7 +428,7 @@ export default function Reader({
   }
 
   return (
-    <div className="relative min-h-screen w-full">
+    <main className="relative min-h-screen w-full">
       {resolvedBrand ? (
         <a
           href={resolvedBrand.href}
@@ -497,11 +503,13 @@ export default function Reader({
                       return null
                     }
                     // The next page sits to the left: the book reads right to left.
+                    // Off-screen pages are inert so Tab skips them.
                     return (
                       <div
                         key={viewIndex}
                         className="absolute inset-y-0 w-full"
                         style={{ left: `${-offset * 100}%` }}
+                        {...(offset !== 0 ? INERT : undefined)}
                       >
                         {renderPage(
                           page,
@@ -526,6 +534,6 @@ export default function Reader({
           <div className="pointer-events-none absolute inset-y-0 right-0 w-1/5 bg-gradient-to-l from-ink/5 via-transparent to-transparent" />
         </div>
       </div>
-    </div>
+    </main>
   )
 }

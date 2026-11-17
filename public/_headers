@@ -1,8 +1,19 @@
-/v/*
-  X-Robots-Tag: noindex, nofollow, noai, noimageai
-
-/embed/*
-  X-Robots-Tag: noindex, nofollow, noai, noimageai
-
 /*
   X-Robots-Tag: noai, noimageai
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Frame-Options: DENY
+  Content-Security-Policy: frame-ancestors 'none'
+
+# Embeddable routes. Keep below /*: rules apply in file order.
+/v/*
+  X-Robots-Tag: noindex, nofollow
+  Link: <https://cdn.bsky.app>; rel=preconnect
+  ! X-Frame-Options
+  ! Content-Security-Policy
+
+/embed/*
+  X-Robots-Tag: noindex, nofollow
+  Link: <https://cdn.bsky.app>; rel=preconnect
+  ! X-Frame-Options
+  ! Content-Security-Policy

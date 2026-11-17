@@ -1,5 +1,5 @@
 import { Agent } from '@atproto/api'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
   COMIC_COLLECTION,
@@ -8,6 +8,7 @@ import {
 } from '../../shared/comicRecord'
 import StatusScreen from '../components/StatusScreen'
 import { useBskyAuth } from '../hooks/useBskyAuth'
+import useDocumentTitle from '../hooks/useDocumentTitle'
 import { toBskyPostUrl } from '../utils/mangaReader'
 import {
   completeLink,
@@ -113,6 +114,11 @@ export default function ManageLinks() {
   // Allow link-only deletion when the PDS record cannot be deleted.
   const [recordDeleteFailedId, setRecordDeleteFailedId] = useState<string | null>(null)
   const [recordDeleteConfirming, setRecordDeleteConfirming] = useState(false)
+  // Shared ids: only one edit panel is open at a time.
+  const editTitleId = useId()
+  const editSideLabelId = useId()
+
+  useDocumentTitle('リンク管理')
 
   const rawHandle = profile?.handle?.toLowerCase()
   const handleLabel = rawHandle
@@ -563,7 +569,7 @@ export default function ManageLinks() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center px-6 py-12">
+    <main className="flex min-h-screen items-center justify-center px-6 py-12">
       <div className="w-full max-w-xl animate-soft-in rounded-3xl border border-ink/10 bg-white/70 p-8 shadow-frame backdrop-blur-sm">
         <div className="flex items-center gap-2 text-[11px] uppercase tracking-[0.4em] text-ink/50">
           <span>SKYBIND</span>
@@ -736,10 +742,14 @@ export default function ManageLinks() {
                       <div className="text-xs font-semibold uppercase tracking-[0.3em] text-ink/50">
                         {link.recordCid ? 'レコードの編集' : 'レコードの作成'}
                       </div>
-                      <div className="mt-3 text-sm font-semibold text-ink/80">
+                      <label
+                        htmlFor={editTitleId}
+                        className="mt-3 block text-sm font-semibold text-ink/80"
+                      >
                         作品タイトル（任意）
-                      </div>
+                      </label>
                       <input
+                        id={editTitleId}
                         type="text"
                         value={editTitle}
                         maxLength={MAX_TITLE_LENGTH}
@@ -748,10 +758,17 @@ export default function ManageLinks() {
                         placeholder="未入力でも保存できます"
                         className="mt-2 w-full rounded-2xl border border-ink/10 bg-paper/80 px-4 py-3 text-sm shadow-sm focus:border-ink/40 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
                       />
-                      <div className="mt-3 text-sm font-semibold text-ink/80">
+                      <div
+                        id={editSideLabelId}
+                        className="mt-3 text-sm font-semibold text-ink/80"
+                      >
                         1ページ目の位置
                       </div>
-                      <div className="mt-2 flex gap-2">
+                      <div
+                        role="group"
+                        aria-labelledby={editSideLabelId}
+                        className="mt-2 flex gap-2"
+                      >
                         {([
                           ['left', '左ページから'],
                           ['right', '右ページから'],
@@ -760,6 +777,7 @@ export default function ManageLinks() {
                             key={side}
                             type="button"
                             disabled={busy}
+                            aria-pressed={editStartSide === side}
                             onClick={() => setEditStartSide(side)}
                             className={`rounded-full px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.25em] transition disabled:cursor-not-allowed disabled:opacity-50 ${
                               editStartSide === side
@@ -913,6 +931,6 @@ export default function ManageLinks() {
           </div>
         ) : null}
       </div>
-    </div>
+    </main>
   )
 }

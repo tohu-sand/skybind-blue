@@ -88,3 +88,21 @@ img {
 ::selection {
   background: rgba(240, 90, 40, 0.25);
 }
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Keep the fade, drop the slide and scale. */
+  .animate-soft-in {
+    animation-name: fade-in;
+  }
+
+  /* Slowed, not stopped: it still signals loading. */
+  .animate-breath {
+    animation-duration: 4.8s;
+  }
+}

@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import StatusScreen from '../components/StatusScreen'
+import useDocumentTitle from '../hooks/useDocumentTitle'
 
 const CONTACT_URL = 'https://forms.gle/6HF3vh6zowttYerc8'
 const LAST_UPDATED = '2026-08-06'
@@ -16,6 +17,8 @@ const Section = ({ title, children }: { title: string; children: ReactNode }) =>
 )
 
 export default function PrivacyPolicy() {
+  useDocumentTitle('プライバシーポリシー')
+
   return (
     <StatusScreen
       showBrand={false}

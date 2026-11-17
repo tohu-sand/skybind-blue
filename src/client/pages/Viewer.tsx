@@ -3,6 +3,7 @@ import { useParams } from 'react-router-dom'
 import Reader from '../components/Reader'
 import StatusScreen from '../components/StatusScreen'
 import { loadFonts } from '../fonts'
+import useDocumentTitle from '../hooks/useDocumentTitle'
 import {
   buildReaderPages,
   readErrorMessage,
@@ -61,17 +62,7 @@ export default function Viewer() {
 
   const pages = useMemo(() => (data ? buildReaderPages(data) : []), [data])
 
-  const title = data?.title?.trim()
-  useEffect(() => {
-    if (!title) {
-      return undefined
-    }
-    const previous = document.title
-    document.title = `${title} - SkyBind`
-    return () => {
-      document.title = previous
-    }
-  }, [title])
+  useDocumentTitle(data?.title?.trim())
 
   // The reader requests fonts after its first page; these states never show one.
   const showsReader = status === 'loading' || (status === 'ready' && pages.length > 0)
