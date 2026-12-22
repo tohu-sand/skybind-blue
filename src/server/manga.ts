@@ -10,7 +10,7 @@ type AuthorProfile = {
   avatar?: string
 }
 
-export type MangaThreadResult = {
+type MangaThreadResult = {
   pages: string[]
   authorDid: string
   // The AppView's canonical (DID-form) URI of the requested post.
@@ -20,11 +20,12 @@ export type MangaThreadResult = {
   // Reading order, starting with the root post.
   posts: { uri: string; cid: string }[]
   rootCid: string | null
+  rootText: string
   // Include labels from replies so they apply to the whole comic record.
   sensitiveSelfLabels: string[]
 }
 
-export type BskyClient = { service: string }
+type BskyClient = { service: string }
 
 type PostLabel = { val?: string; neg?: boolean }
 
@@ -65,11 +66,14 @@ const XRPC_TIMEOUT_MS = 10_000
 // Allow large thread responses while bounding memory use.
 const XRPC_MAX_BYTES = 5 * 1024 * 1024
 const XRPC_ERROR_MAX_BYTES = 64 * 1024
+// Parsed records can take many times their size in memory.
+const RECORD_MAX_BYTES = 512 * 1024
 
 const xrpcGet = async <T,>(
   client: BskyClient,
   nsid: string,
   params: Record<string, string | number>,
+  maxBytes = XRPC_MAX_BYTES,
 ): Promise<T> => {
   const url = new URL(`/xrpc/${nsid}`, client.service)
   for (const [key, value] of Object.entries(params)) {
@@ -107,7 +111,7 @@ const xrpcGet = async <T,>(
       throw error
     }
     return JSON.parse(
-      await readBodyCapped(response, controller, XRPC_MAX_BYTES, '応答が大きすぎます。'),
+      await readBodyCapped(response, controller, maxBytes, '応答が大きすぎます。'),
     ) as T
   } finally {
     clearTimeout(timer)
@@ -244,7 +248,8 @@ export const resolvePostUri = async (agent: BskyClient, input: string) => {
     throw new Error('BlueskyのポストURLを入力してください。')
   }
 
-  const handleOrDid = segments[profileIndex + 1]
+  // Some encoders escape the colons in DIDs.
+  const handleOrDid = segments[profileIndex + 1]?.replace(/%3A/gi, ':')
   const postKeyword = segments[profileIndex + 2]
   const rkey = segments[profileIndex + 3]
 
@@ -275,6 +280,7 @@ export const fetchMangaThread = async (
   let author: AuthorProfile | null = null
   let rootUri: string | null = null
   let rootCid: string | null = null
+  let rootText = ''
   let currentUri: string | null = uri
   let steps = 0
   const maxSteps = 250
@@ -306,10 +312,11 @@ export const fetchMangaThread = async (
       rootUri = response.thread.post.uri
       rootCid =
         typeof response.thread.post.cid === 'string' ? response.thread.post.cid : null
+      rootText = response.thread.post.record?.text ?? ''
     }
 
     let current: ThreadViewPost | null = response.thread
-    let lastNode: ThreadViewPost | null = current
+    let lastNode: ThreadViewPost = response.thread
     let newVisits = 0
     let stepsInChunk = 0
 
@@ -356,10 +363,6 @@ export const fetchMangaThread = async (
       current = next
     }
 
-    if (!lastNode) {
-      break
-    }
-
     const replyCount = lastNode.post.replyCount
     const replyCountKnown = typeof replyCount === 'number'
     const hasMoreReplies = replyCountKnown ? replyCount > 0 : false
@@ -382,6 +385,7 @@ export const fetchMangaThread = async (
     author: author ?? { did: authorDid },
     posts,
     rootCid,
+    rootText,
     sensitiveSelfLabels: Array.from(sensitiveSelfLabelSet),
   }
 }
@@ -408,6 +412,7 @@ export const findPublishedLinkPost = async (
     const params: Record<string, string | number> = {
       actor: authorDid,
       limit: 100,
+      filter: 'posts_no_replies',
     }
     if (cursor) {
       params.cursor = cursor
@@ -465,7 +470,7 @@ export const findPublishedLinkPost = async (
   return best?.uri ?? null
 }
 
-export type PostSummary = {
+type PostSummary = {
   text: string
   cid: string | null
   authorDid: string
@@ -540,6 +545,7 @@ export const fetchRepoRecord = async (
     client,
     'com.atproto.repo.getRecord',
     { repo: did, collection, rkey },
+    RECORD_MAX_BYTES,
   )
   if (
     typeof response.uri !== 'string' ||

@@ -1,11 +1,13 @@
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import { cors } from 'hono/cors'
 import { HTTPException } from 'hono/http-exception'
 import {
   COMIC_COLLECTION,
+  MAX_TITLE_LENGTH,
   SERVICE_AUTH_LXM,
   parseComicRecordUri,
   parsePostUri,
+  type StartSide,
 } from '../shared/comicRecord'
 import {
   LINK_ID_PATTERN,
@@ -43,23 +45,14 @@ type MangaRow = {
   created_at?: number | null
 }
 
-type InsertLinkInput = {
-  id?: string
-  authorDid: string
-  title?: string | null
-  pagesJson: string
-  startSide: 'right' | 'left'
-  originalPostUri: string
-  state: 'pending' | 'active'
-}
-
 const MAX_LINKS_PER_AUTHOR = 100
 // Cache viewer responses to reduce sequential upstream thread requests.
 const VIEWER_CACHE_SECONDS = 60
+// Keep this short because a new post may not be indexed yet.
+const POST_GONE_CACHE_SECONDS = 10
 // Abandoned reservations stop counting toward the author's quota after this period.
 const PENDING_TTL_SECONDS = 24 * 60 * 60
-const COUNT_LINKS_SQL = `SELECT COUNT(1) as count FROM manga_links WHERE author_did = ? AND NOT (state = 'pending' AND created_at < (CAST(strftime('%s','now') AS INTEGER) - ${PENDING_TTL_SECONDS}))`
-// Enforce the quota within INSERT to prevent races after the initial count.
+// Enforce the quota within INSERT so concurrent requests cannot exceed it.
 const QUOTA_GUARD_SQL = `(SELECT COUNT(1) FROM manga_links WHERE author_did = ? AND NOT (state = 'pending' AND created_at < (CAST(strftime('%s','now') AS INTEGER) - ${PENDING_TTL_SECONDS}))) < ${MAX_LINKS_PER_AUTHOR}`
 const QUOTA_ERROR_MESSAGE = `リンク生成は1アカウントあたり${MAX_LINKS_PER_AUTHOR}件までです。`
 // Retain pending rows beyond quota expiry so already-published URLs remain repairable.
@@ -72,8 +65,9 @@ const purgeExpiredPending = (db: D1Database, authorDid: string) =>
     .bind(authorDid)
     .run()
 
+// Upstream and runtime errors are in English; show only our own Japanese messages.
 const toErrorMessage = (err: unknown, fallback: string) =>
-  err instanceof Error && err.message ? err.message : fallback
+  err instanceof Error && /[ぁ-んァ-ヶ]/.test(err.message) ? err.message : fallback
 
 const isNotFoundError = (err: unknown) => {
   if (!err || typeof err !== 'object') {
@@ -93,9 +87,26 @@ const isNotFoundError = (err: unknown) => {
   )
 }
 
-const getPostAuthorDid = (uri: string) => {
-  const match = /^at:\/\/(did:[^/]+)\/app\.bsky\.feed\.post\/[^/?#]+$/.exec(uri)
-  return match?.[1] ?? null
+const viewerUrlFor = (env: Bindings, id: string) =>
+  new URL(`/v/${id}`, env.APP_URL || 'https://skybind.blue').toString()
+
+const publicAgent = (env: Bindings) =>
+  createAgent(env.BSKY_PUBLIC_API || 'https://public.api.bsky.app')
+
+const authenticate = async (c: Context<{ Bindings: Bindings }>) => {
+  if (!c.env.DB) {
+    throw new HTTPException(500, { message: 'DBバインドが未設定です。' })
+  }
+  const authorDid = await requireServiceAuth(
+    c.req.header('Authorization'),
+    SERVICE_AUTH_LXM,
+    c.env.DB,
+  )
+  // Schedule nonce cleanup even if the request fails after authentication.
+  c.executionCtx.waitUntil(
+    purgeExpiredJti(c.env.DB).catch((err) => console.error(err)),
+  )
+  return authorDid
 }
 
 export const app = new Hono<{ Bindings: Bindings }>()
@@ -104,6 +115,10 @@ app.use(
   '*',
   cors({
     origin: (origin, c) => {
+      // Viewer data is public and needs no credentials.
+      if (c.req.method === 'GET' && c.req.path.startsWith('/api/manga/')) {
+        return '*'
+      }
       const allowed = (c.env as Bindings | undefined)?.APP_URL ?? 'https://skybind.blue'
       return origin === allowed ? origin : null
     },
@@ -112,12 +127,14 @@ app.use(
 
 app.get('/api/health', (c) => c.json({ ok: true }))
 
-const insertMangaLink = async (db: D1Database, input: InsertLinkInput) => {
-  let insertedId = ''
-  const tries = input.id ? 1 : 5
-
-  for (let attempt = 0; attempt < tries; attempt += 1) {
-    const candidate = input.id ?? generateShortId()
+// Returns null when the author is at the quota.
+const reserveLink = async (
+  db: D1Database,
+  authorDid: string,
+  link: { title?: string; startSide: StartSide },
+): Promise<string | null> => {
+  for (let attempt = 1; ; attempt += 1) {
+    const id = generateShortId()
     try {
       const result = await db
         .prepare(
@@ -126,110 +143,54 @@ const insertMangaLink = async (db: D1Database, input: InsertLinkInput) => {
            WHERE ${QUOTA_GUARD_SQL}`,
         )
         .bind(
-          candidate,
-          input.authorDid,
-          input.title ?? null,
-          input.pagesJson,
-          input.startSide,
-          input.originalPostUri,
-          input.state,
-          input.authorDid,
+          id,
+          authorDid,
+          link.title ?? null,
+          '[]',
+          link.startSide,
+          'pending',
+          'pending',
+          authorDid,
         )
         .run()
       // ID collisions throw; zero changes means the quota guard rejected the insert.
-      if (!result.meta.changes) {
-        throw new HTTPException(429, { message: QUOTA_ERROR_MESSAGE })
-      }
-      insertedId = candidate
-      break
+      return result.meta.changes ? id : null
     } catch (err) {
-      if (err instanceof HTTPException) {
-        throw err
-      }
-      if (attempt === tries - 1) {
+      if (attempt === 5) {
         throw err
       }
     }
   }
-
-  if (!insertedId) {
-    throw new HTTPException(500, { message: 'ID生成に失敗しました。' })
-  }
-
-  return insertedId
 }
 
 app.post('/api/manga/reserve', async (c) => {
-  if (!c.env.DB) {
-    return c.json({ error: 'DBバインドが未設定です。' }, 500)
-  }
-  const authorDid = await requireServiceAuth(
-    c.req.header('Authorization'),
-    SERVICE_AUTH_LXM,
-    c.env.DB,
-  )
-  // Schedule nonce cleanup even if payload parsing fails after authentication.
-  c.executionCtx.waitUntil(
-    purgeExpiredJti(c.env.DB).catch((err) => console.error(err)),
-  )
+  const authorDid = await authenticate(c)
   const payload = await readReservePayload(c)
 
+  let id: string | null
   try {
     await purgeExpiredPending(c.env.DB, authorDid)
-    const row = (await c.env.DB.prepare(COUNT_LINKS_SQL)
-      .bind(authorDid)
-      .first()) as { count?: number | string } | null
-    const count = Number(row?.count ?? 0)
-    if (count >= MAX_LINKS_PER_AUTHOR) {
-      return c.json({ error: QUOTA_ERROR_MESSAGE }, 429)
-    }
+    id = await reserveLink(c.env.DB, authorDid, payload)
   } catch (err) {
-    console.error(err)
-    return c.json({ error: '件数確認に失敗しました。' }, 500)
-  }
-
-  let insertedId = ''
-  try {
-    insertedId = await insertMangaLink(c.env.DB, {
-      authorDid,
-      title: payload.title ?? null,
-      pagesJson: JSON.stringify([]),
-      startSide: payload.startSide,
-      originalPostUri: 'pending',
-      state: 'pending',
-    })
-  } catch (err) {
-    if (err instanceof HTTPException) {
-      throw err
-    }
     console.error(err)
     return c.json({ error: 'DBへの書き込みに失敗しました。' }, 500)
   }
+  if (!id) {
+    return c.json({ error: QUOTA_ERROR_MESSAGE }, 429)
+  }
 
-  const baseUrl = c.env.APP_URL || 'https://skybind.blue'
-  const viewerUrl = new URL(`/v/${insertedId}`, baseUrl).toString()
-
-  return c.json({ id: insertedId, viewerUrl })
+  return c.json({ id, viewerUrl: viewerUrlFor(c.env, id) })
 })
 
 app.post('/api/manga/generate', async (c) => {
-  if (!c.env.DB) {
-    return c.json({ error: 'DBバインドが未設定です。' }, 500)
-  }
-  const authorDid = await requireServiceAuth(
-    c.req.header('Authorization'),
-    SERVICE_AUTH_LXM,
-    c.env.DB,
-  )
-  c.executionCtx.waitUntil(
-    purgeExpiredJti(c.env.DB).catch((err) => console.error(err)),
-  )
+  const authorDid = await authenticate(c)
   const payload = await readGeneratePayload(c)
-  const agent = createAgent(c.env.BSKY_PUBLIC_API || 'https://public.api.bsky.app')
+  const agent = publicAgent(c.env)
   let postUri = ''
   try {
     postUri = await resolvePostUri(agent, payload.postUrl)
   } catch (err) {
+    console.error(err)
     return c.json(
       { error: toErrorMessage(err, 'ポストURLの解決に失敗しました。') },
       400,
@@ -253,7 +214,7 @@ app.post('/api/manga/generate', async (c) => {
   // re-resolved on every view and follow the handle to whoever holds it later.
   if (
     thread.authorDid !== authorDid ||
-    getPostAuthorDid(thread.originalPostUri) !== authorDid
+    parsePostUri(thread.originalPostUri)?.did !== authorDid
   ) {
     return c.json({ error: '作者本人のみURLを生成できます。' }, 403)
   }
@@ -262,89 +223,93 @@ app.post('/api/manga/generate', async (c) => {
     return c.json({ error: '画像付きのポストが見つかりませんでした。' }, 400)
   }
 
-  if (!c.env.DB) {
-    return c.json({ error: 'DBバインドが未設定です。' }, 500)
-  }
-
-  const baseUrlForGenerate = c.env.APP_URL || 'https://skybind.blue'
+  const findActiveLink = () =>
+    c.env.DB.prepare(
+      "SELECT id, title FROM manga_links WHERE author_did = ? AND original_post_uri = ? AND state = 'active' ORDER BY created_at DESC LIMIT 1",
+    )
+      .bind(authorDid, thread.originalPostUri)
+      .first<{ id: string; title: string | null }>()
+  const respond = (id: string, reusedLink?: { title: string | null }) =>
+    c.json({
+      id,
+      viewerUrl: viewerUrlFor(c.env, id),
+      rootUri: thread.originalPostUri,
+      rootCid: thread.rootCid,
+      posts: thread.posts,
+      pageCount: thread.pages.length,
+      sensitiveSelfLabels: thread.sensitiveSelfLabels,
+      reused: reusedLink ? true : undefined,
+      title: reusedLink?.title || undefined,
+    })
 
   // Reuse existing links before checking the quota so authors at the limit can retrieve them.
   try {
-    const existing = (await c.env.DB.prepare(
-      "SELECT id FROM manga_links WHERE author_did = ? AND original_post_uri = ? AND state = 'active' ORDER BY created_at DESC LIMIT 1",
+    const existing = await findActiveLink()
+    if (existing) {
+      return respond(existing.id, existing)
+    }
+    // Activate a reservation only for its original post; later posts may quote its URL.
+    const reserved = await c.env.DB.prepare(
+      "SELECT id, created_at FROM manga_links WHERE author_did = ? AND original_post_uri = 'pending' AND instr(?, '/v/' || id) > 0 ORDER BY created_at DESC LIMIT 1",
     )
-      .bind(authorDid, thread.originalPostUri)
-      .first()) as { id?: string } | null
-    if (existing?.id) {
-      return c.json({
-        id: existing.id,
-        viewerUrl: new URL(`/v/${existing.id}`, baseUrlForGenerate).toString(),
-        rootUri: thread.originalPostUri,
-        rootCid: thread.rootCid,
-        posts: thread.posts,
-        pageCount: thread.pages.length,
-        sensitiveSelfLabels: thread.sensitiveSelfLabels,
-        reused: true,
-      })
+      .bind(authorDid, thread.rootText)
+      .first<{ id: string; created_at: number | null }>()
+    const publishedUri =
+      reserved &&
+      (await findPublishedLinkPost(
+        agent,
+        authorDid,
+        reserved.id,
+        reserved.created_at,
+      ).catch((err) => {
+        console.error('pending link scan failed', err)
+        return null
+      }))
+    if (reserved && publishedUri === thread.originalPostUri) {
+      await c.env.DB.prepare(
+        `UPDATE manga_links SET original_post_uri = ?, state = 'active'
+         WHERE id = ? AND original_post_uri = 'pending'
+           AND NOT EXISTS (SELECT 1 FROM manga_links WHERE author_did = ? AND original_post_uri = ? AND state = 'active')`,
+      )
+        .bind(thread.originalPostUri, reserved.id, authorDid, thread.originalPostUri)
+        .run()
+      const activated = await findActiveLink()
+      if (activated) {
+        return respond(activated.id, activated)
+      }
     }
   } catch (err) {
     console.error(err)
     return c.json({ error: '既存リンクの確認に失敗しました。' }, 500)
   }
 
-  try {
-    await purgeExpiredPending(c.env.DB, authorDid)
-    const row = (await c.env.DB.prepare(COUNT_LINKS_SQL)
-      .bind(authorDid)
-      .first()) as { count?: number | string } | null
-    const count = Number(row?.count ?? 0)
-    if (count >= MAX_LINKS_PER_AUTHOR) {
-      return c.json({ error: QUOTA_ERROR_MESSAGE }, 429)
-    }
-  } catch (err) {
-    console.error(err)
-    return c.json({ error: '件数確認に失敗しました。' }, 500)
-  }
-
   // A comic record points to one viewer URL. Check duplicates and quota atomically;
   // a concurrent request that loses the insert reuses the existing link.
-  let insertedId = ''
-  let reused = false
+  const id = generateShortId()
   try {
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const candidate = generateShortId()
-      const result = await c.env.DB.prepare(
-        `INSERT INTO manga_links (id, author_did, title, pages_json, start_side, original_post_uri, state)
-         SELECT ?, ?, ?, ?, ?, ?, 'active'
-         WHERE NOT EXISTS (SELECT 1 FROM manga_links WHERE author_did = ? AND original_post_uri = ? AND state = 'active')
-           AND ${QUOTA_GUARD_SQL}`,
+    await purgeExpiredPending(c.env.DB, authorDid)
+    const result = await c.env.DB.prepare(
+      `INSERT INTO manga_links (id, author_did, title, pages_json, start_side, original_post_uri, state)
+       SELECT ?, ?, ?, ?, ?, ?, 'active'
+       WHERE NOT EXISTS (SELECT 1 FROM manga_links WHERE author_did = ? AND original_post_uri = ? AND state = 'active')
+         AND ${QUOTA_GUARD_SQL}`,
+    )
+      .bind(
+        id,
+        authorDid,
+        payload.title ?? null,
+        '[]',
+        payload.startSide,
+        thread.originalPostUri,
+        authorDid,
+        thread.originalPostUri,
+        authorDid,
       )
-        .bind(
-          candidate,
-          authorDid,
-          payload.title ?? null,
-          JSON.stringify([]),
-          payload.startSide,
-          thread.originalPostUri,
-          authorDid,
-          thread.originalPostUri,
-          authorDid,
-        )
-        .run()
-      if (result.meta.changes && result.meta.changes > 0) {
-        insertedId = candidate
-        break
-      }
-      // Check whether another request inserted the link.
-      const existing = (await c.env.DB.prepare(
-        "SELECT id FROM manga_links WHERE author_did = ? AND original_post_uri = ? AND state = 'active' ORDER BY created_at DESC LIMIT 1",
-      )
-        .bind(authorDid, thread.originalPostUri)
-        .first()) as { id?: string } | null
-      if (existing?.id) {
-        insertedId = existing.id
-        reused = true
-        break
+      .run()
+    if (!result.meta.changes) {
+      const existing = await findActiveLink()
+      if (existing) {
+        return respond(existing.id, existing)
       }
       // No concurrent link exists, so the quota guard rejected the insert.
       return c.json({ error: QUOTA_ERROR_MESSAGE }, 429)
@@ -353,28 +318,16 @@ app.post('/api/manga/generate', async (c) => {
     console.error(err)
     return c.json({ error: 'DBへの書き込みに失敗しました。' }, 500)
   }
-  if (!insertedId) {
-    return c.json({ error: 'ID生成に失敗しました。' }, 500)
-  }
 
-  const viewerUrl = new URL(`/v/${insertedId}`, baseUrlForGenerate).toString()
-
-  return c.json({
-    id: insertedId,
-    viewerUrl,
-    rootUri: thread.originalPostUri,
-    rootCid: thread.rootCid,
-    posts: thread.posts,
-    pageCount: thread.pages.length,
-    sensitiveSelfLabels: thread.sensitiveSelfLabels,
-    reused: reused || undefined,
-  })
+  return respond(id)
 })
 
 // Record completion needs no service auth, so bound its upstream fetches.
 // These limits apply per isolate; global limits require platform WAF rules.
 const RATE_WINDOW_MS = 60 * 1000
 const RATE_MAX_ATTEMPTS = 30
+// Above the IP limit, so one client cannot block another author's link.
+const LINK_RATE_MAX_ATTEMPTS = 150
 const RATE_BUCKET_MAX = 10_000
 const rateBuckets = new Map<string, { count: number; resetAt: number }>()
 
@@ -402,6 +355,23 @@ const isRateLimited = (key: string, maxAttempts = RATE_MAX_ATTEMPTS): boolean =>
   return false
 }
 
+// One IPv6 host usually controls a whole /64, so key those clients by prefix.
+const toRateLimitIp = (ip: string) => {
+  // IPv4-mapped addresses contain dots and must not share one prefix.
+  if (!ip.includes(':') || ip.includes('.')) {
+    return ip
+  }
+  const [head, tail] = ip
+    .toLowerCase()
+    .split('::')
+    .map((part) => part.split(':').filter(Boolean))
+  const gap = tail ? Math.max(0, 8 - head.length - tail.length) : 0
+  return [...head, ...Array<string>(gap).fill('0'), ...(tail ?? [])]
+    .slice(0, 4)
+    .map((group) => group.replace(/^0+(?=.)/, ''))
+    .join(':')
+}
+
 // atproto uses CIDv1 in lowercase base32 ("b..." multibase prefix).
 const isLikelyCid = (value: unknown): value is string =>
   typeof value === 'string' && /^b[a-z2-7]{10,}$/.test(value)
@@ -411,7 +381,7 @@ const validateComicRecord = (
   record: FetchedRecord,
   expected: {
     recordUri: string
-    recordCid?: string
+    recordCid: string
     did: string
     rkey: string
     viewerUrl: string
@@ -420,7 +390,7 @@ const validateComicRecord = (
   if (record.uri !== expected.recordUri) {
     return { error: '取得したレコードのURIが一致しません。', status: 400 }
   }
-  if (expected.recordCid && expected.recordCid !== record.cid) {
+  if (expected.recordCid !== record.cid) {
     return { error: 'レコードが書き込み後に変更されています。', status: 409 }
   }
   const value = record.value
@@ -503,7 +473,7 @@ const validateComicRecord = (
 
 app.post('/api/manga/complete', async (c) => {
   // Count malformed and oversized bodies toward the IP limit before parsing.
-  const clientIp = c.req.header('CF-Connecting-IP') ?? 'unknown'
+  const clientIp = toRateLimitIp(c.req.header('CF-Connecting-IP') ?? 'unknown')
   if (isRateLimited(`ip:${clientIp}`)) {
     return c.json(
       { error: '試行回数が多すぎます。しばらく待ってから再試行してください。' },
@@ -513,7 +483,10 @@ app.post('/api/manga/complete', async (c) => {
 
   const payload = await readCompletePayload(c)
 
-  if (isRateLimited(`link:${payload.id}`)) {
+  if (
+    payload.kind === 'record' &&
+    isRateLimited(`link:${payload.id}`, LINK_RATE_MAX_ATTEMPTS)
+  ) {
     return c.json(
       { error: '試行回数が多すぎます。しばらく待ってから再試行してください。' },
       429,
@@ -534,8 +507,7 @@ app.post('/api/manga/complete', async (c) => {
     return c.json({ error: 'リンクが見つかりませんでした。' }, 404)
   }
 
-  const baseUrl = c.env.APP_URL || 'https://skybind.blue'
-  const viewerUrl = new URL(`/v/${payload.id}`, baseUrl).toString()
+  const viewerUrl = viewerUrlFor(c.env, payload.id)
   const wasPending = row.original_post_uri === 'pending'
 
   if (payload.kind === 'record') {
@@ -576,7 +548,7 @@ app.post('/api/manga/complete', async (c) => {
     }
 
     // Verify the subject against the live post, including its CID and author.
-    const agent = createAgent(c.env.BSKY_PUBLIC_API || 'https://public.api.bsky.app')
+    const agent = publicAgent(c.env)
     try {
       const subjectPost = await fetchPostSummary(agent, subjectUri)
       if (subjectPost.authorDid !== parsed.did) {
@@ -595,15 +567,14 @@ app.post('/api/manga/complete', async (c) => {
 
     const recordTitle =
       typeof record.value.title === 'string'
-        ? record.value.title.slice(0, 100)
+        ? record.value.title.slice(0, MAX_TITLE_LENGTH)
         : null
     const recordStartSide = record.value.startSide === 'left' ? 'left' : 'right'
 
-    // Match the previously read URI and CID to prevent concurrent rebinds or stale
-    // metadata writes. IS handles a nullable record_cid.
+    // Accept a concurrent bind to the same post, but reject rebinds and stale writes.
     try {
       const updated = await c.env.DB.prepare(
-        "UPDATE manga_links SET original_post_uri = ?, record_cid = ?, state = 'active', title = ?, start_side = ? WHERE id = ? AND original_post_uri = ? AND record_cid IS ?",
+        "UPDATE manga_links SET original_post_uri = ?, record_cid = ?, state = 'active', title = ?, start_side = ? WHERE id = ? AND original_post_uri IN ('pending', ?) AND record_cid IS ?",
       )
         .bind(
           subjectUri,
@@ -611,7 +582,7 @@ app.post('/api/manga/complete', async (c) => {
           recordTitle,
           recordStartSide,
           payload.id,
-          row.original_post_uri,
+          subjectUri,
           row.record_cid,
         )
         .run()
@@ -635,30 +606,24 @@ app.post('/api/manga/complete', async (c) => {
   }
 
   // Failed record writes fall back to service auth.
-  const authorDid = await requireServiceAuth(
-    c.req.header('Authorization'),
-    SERVICE_AUTH_LXM,
-    c.env.DB,
-  )
-  c.executionCtx.waitUntil(
-    purgeExpiredJti(c.env.DB).catch((err) => console.error(err)),
-  )
+  const authorDid = await authenticate(c)
   if (row.author_did !== authorDid) {
     return c.json({ error: '作者本人のみURLを更新できます。' }, 403)
   }
 
-  const agent = createAgent(c.env.BSKY_PUBLIC_API || 'https://public.api.bsky.app')
+  const agent = publicAgent(c.env)
   let postUri = ''
   try {
     postUri = await resolvePostUri(agent, payload.postUrl)
   } catch (err) {
+    console.error(err)
     return c.json(
       { error: toErrorMessage(err, 'ポストURLの解決に失敗しました。') },
       400,
     )
   }
 
-  const postAuthorDid = getPostAuthorDid(postUri)
+  const postAuthorDid = parsePostUri(postUri)?.did
   if (!postAuthorDid) {
     return c.json({ error: 'BlueskyのポストURLを入力してください。' }, 400)
   }
@@ -682,12 +647,12 @@ app.post('/api/manga/complete', async (c) => {
       )
     }
 
-    // A concurrent completion must not rebind an already-active link.
+    // Accept a concurrent bind to the same post, but reject rebinds.
     try {
       const updated = await c.env.DB.prepare(
-        "UPDATE manga_links SET original_post_uri = ?, state = 'active' WHERE id = ? AND original_post_uri = 'pending'",
+        "UPDATE manga_links SET original_post_uri = ?, state = 'active' WHERE id = ? AND original_post_uri IN ('pending', ?)",
       )
-        .bind(postUri, payload.id)
+        .bind(postUri, payload.id, postUri)
         .run()
       if (!updated.meta.changes) {
         return c.json(
@@ -703,6 +668,10 @@ app.post('/api/manga/complete', async (c) => {
     return c.json({ id: payload.id, viewerUrl, pending: true })
   }
 
+  if (postUri !== row.original_post_uri) {
+    return c.json({ error: '既存リンクと異なるスレッドは紐づけできません。' }, 409)
+  }
+
   return c.json({ id: payload.id, viewerUrl })
 })
 
@@ -713,16 +682,17 @@ const REPAIR_MAX_ATTEMPTS = 3
 const tryRepairPendingLink = async (
   c: { env: Bindings; req: { header: (name: string) => string | undefined } },
   row: MangaRow,
-): Promise<string | null> => {
-  const clientIp = c.req.header('CF-Connecting-IP') ?? 'unknown'
+): Promise<MangaRow | null> => {
+  const clientIp = toRateLimitIp(c.req.header('CF-Connecting-IP') ?? 'unknown')
+  // Check the IP first to preserve the link's scan budget.
   if (
-    isRateLimited(`repair:${row.id}`, REPAIR_MAX_ATTEMPTS) ||
-    isRateLimited(`repairip:${clientIp}`, REPAIR_MAX_ATTEMPTS)
+    isRateLimited(`repairip:${clientIp}`, REPAIR_MAX_ATTEMPTS) ||
+    isRateLimited(`repair:${row.id}`, REPAIR_MAX_ATTEMPTS)
   ) {
     return null
   }
 
-  const agent = createAgent(c.env.BSKY_PUBLIC_API || 'https://public.api.bsky.app')
+  const agent = publicAgent(c.env)
   let foundUri: string | null = null
   try {
     foundUri = await findPublishedLinkPost(
@@ -735,7 +705,7 @@ const tryRepairPendingLink = async (
     console.error('pending repair scan failed', err)
     return null
   }
-  if (!foundUri || getPostAuthorDid(foundUri) !== row.author_did) {
+  if (!foundUri || parsePostUri(foundUri)?.did !== row.author_did) {
     return null
   }
 
@@ -747,13 +717,19 @@ const tryRepairPendingLink = async (
       .bind(foundUri, row.id)
       .run()
     if (!updated.meta.changes) {
-      return null
+      // Another request may have activated the link first; serve its result.
+      const current = (await c.env.DB.prepare(
+        'SELECT id, author_did, title, start_side, original_post_uri, record_cid FROM manga_links WHERE id = ?',
+      )
+        .bind(row.id)
+        .first()) as MangaRow | null
+      return current && current.original_post_uri !== 'pending' ? current : null
     }
   } catch (err) {
     console.error('pending repair update failed', err)
     return null
   }
-  return foundUri
+  return { ...row, original_post_uri: foundUri }
 }
 
 app.get('/api/manga/:id', async (c) => {
@@ -774,7 +750,7 @@ app.get('/api/manga/:id', async (c) => {
     return cached
   }
 
-  const row = (await c.env.DB.prepare(
+  let row = (await c.env.DB.prepare(
     'SELECT id, author_did, title, start_side, original_post_uri, record_cid, created_at FROM manga_links WHERE id = ?',
   )
     .bind(id)
@@ -785,39 +761,39 @@ app.get('/api/manga/:id', async (c) => {
   }
 
   if (row.original_post_uri === 'pending') {
-    const repairedUri = await tryRepairPendingLink(c, row)
-    if (!repairedUri) {
+    const repaired = await tryRepairPendingLink(c, row)
+    if (!repaired) {
       return c.json({ error: 'このリンクはまだ作成が完了していません。' }, 404)
     }
-    row.original_post_uri = repairedUri
+    row = repaired
   }
 
-  const agent = createAgent(c.env.BSKY_PUBLIC_API || 'https://public.api.bsky.app')
+  const agent = publicAgent(c.env)
   let thread: Awaited<ReturnType<typeof fetchMangaThread>>
   try {
     thread = await fetchMangaThread(agent, row.original_post_uri)
   } catch (err) {
     console.error(err)
     if (isNotFoundError(err)) {
-      return c.json({ error: '元の投稿が削除されたか非公開です。' }, 404)
+      const notFound = c.json({ error: '元の投稿が削除されたか非公開です。' }, 404)
+      notFound.headers.set(
+        'Cache-Control',
+        `public, max-age=0, s-maxage=${POST_GONE_CACHE_SECONDS}`,
+      )
+      c.executionCtx.waitUntil(cache.put(cacheKey, notFound.clone()))
+      return notFound
     }
     return c.json({ error: 'スレッド取得に失敗しました。' }, 502)
   }
 
-  const pages = thread.pages
-  const author =
-    thread.author && thread.author.did
-      ? thread.author
-      : { did: thread.authorDid || row.author_did }
-
   const response = c.json({
     id: row.id,
     title: row.title ?? undefined,
-    pages,
+    pages: thread.pages,
     startSide: row.start_side === 'left' ? 'left' : 'right',
     originalPostUri: row.original_post_uri,
     hasSensitive: thread.hasSensitive,
-    author,
+    author: thread.author,
     // Only verified records have a stored CID.
     recordCid: row.record_cid ?? undefined,
   })
@@ -843,17 +819,7 @@ type ManagedLinkRow = {
 const MANAGE_LIST_LIMIT = 200
 
 app.get('/api/manage/links', async (c) => {
-  if (!c.env.DB) {
-    return c.json({ error: 'DBバインドが未設定です。' }, 500)
-  }
-  const authorDid = await requireServiceAuth(
-    c.req.header('Authorization'),
-    SERVICE_AUTH_LXM,
-    c.env.DB,
-  )
-  c.executionCtx.waitUntil(
-    purgeExpiredJti(c.env.DB).catch((err) => console.error(err)),
-  )
+  const authorDid = await authenticate(c)
 
   try {
     await purgeExpiredPending(c.env.DB, authorDid)
@@ -862,7 +828,6 @@ app.get('/api/manage/links', async (c) => {
     )
       .bind(authorDid)
       .all()
-    const baseUrl = c.env.APP_URL || 'https://skybind.blue'
     const links = ((result.results ?? []) as ManagedLinkRow[]).map((row) => ({
       id: row.id,
       title: row.title ?? undefined,
@@ -871,7 +836,7 @@ app.get('/api/manage/links', async (c) => {
       recordCid: row.record_cid ?? undefined,
       state: row.state === 'pending' ? 'pending' : 'active',
       createdAt: typeof row.created_at === 'number' ? row.created_at : undefined,
-      viewerUrl: new URL(`/v/${row.id}`, baseUrl).toString(),
+      viewerUrl: viewerUrlFor(c.env, row.id),
     }))
     return c.json({ links })
   } catch (err) {
@@ -881,17 +846,7 @@ app.get('/api/manage/links', async (c) => {
 })
 
 app.delete('/api/manage/links/:id', async (c) => {
-  if (!c.env.DB) {
-    return c.json({ error: 'DBバインドが未設定です。' }, 500)
-  }
-  const authorDid = await requireServiceAuth(
-    c.req.header('Authorization'),
-    SERVICE_AUTH_LXM,
-    c.env.DB,
-  )
-  c.executionCtx.waitUntil(
-    purgeExpiredJti(c.env.DB).catch((err) => console.error(err)),
-  )
+  const authorDid = await authenticate(c)
 
   const id = c.req.param('id')
   if (!LINK_ID_PATTERN.test(id)) {
@@ -919,17 +874,7 @@ app.delete('/api/manage/links/:id', async (c) => {
 
 // The client deletes the PDS record; this endpoint clears its stored verification.
 app.delete('/api/manage/links/:id/record', async (c) => {
-  if (!c.env.DB) {
-    return c.json({ error: 'DBバインドが未設定です。' }, 500)
-  }
-  const authorDid = await requireServiceAuth(
-    c.req.header('Authorization'),
-    SERVICE_AUTH_LXM,
-    c.env.DB,
-  )
-  c.executionCtx.waitUntil(
-    purgeExpiredJti(c.env.DB).catch((err) => console.error(err)),
-  )
+  const authorDid = await authenticate(c)
 
   const id = c.req.param('id')
   if (!LINK_ID_PATTERN.test(id)) {
@@ -956,6 +901,10 @@ app.delete('/api/manage/links/:id/record', async (c) => {
       if (!row || row.author_did !== authorDid) {
         return c.json({ error: 'リンクが見つかりませんでした。' }, 404)
       }
+      // A retry after a lost response finds the record already detached.
+      if (row.record_cid === null) {
+        return c.json({ ok: true })
+      }
       return c.json(
         { error: '別の更新と競合しました。ページを再読み込みしてください。' },
         409,
@@ -968,6 +917,8 @@ app.delete('/api/manage/links/:id/record', async (c) => {
 
   return c.json({ ok: true })
 })
+
+app.notFound((c) => c.json({ error: '見つかりませんでした。' }, 404))
 
 app.onError((err, c) => {
   // Clients parse all API responses as JSON, including HTTPException errors.

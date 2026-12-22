@@ -1,16 +1,17 @@
 import type { Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
+import { MAX_TITLE_LENGTH, type StartSide } from '../shared/comicRecord'
 
 // Caller identity comes from service auth or the verified record, never the payload.
 type GeneratePayload = {
   postUrl: string
   title?: string
-  startSide: 'right' | 'left'
+  startSide: StartSide
 }
 
 type ReservePayload = {
   title?: string
-  startSide: 'right' | 'left'
+  startSide: StartSide
 }
 
 // A failed record write falls back to postUrl with service auth.
@@ -74,9 +75,7 @@ const readJsonBody = async (c: Context): Promise<Record<string, unknown>> => {
   return body
 }
 
-const readStartSide = (value: unknown) => (value === 'left' ? 'left' : 'right')
-
-const MAX_TITLE_LENGTH = 100
+const readStartSide = (value: unknown): StartSide => (value === 'left' ? 'left' : 'right')
 
 const readTitle = (value: unknown) =>
   value ? String(value).trim().slice(0, MAX_TITLE_LENGTH) || undefined : undefined

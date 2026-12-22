@@ -17,3 +17,14 @@
   Link: <https://cdn.bsky.app>; rel=preconnect
   ! X-Frame-Options
   ! Content-Security-Policy
+
+# Must match the reader's fetch exactly, or the request is sent twice.
+/v/:id
+  Link: </api/manga/:id>; rel=preload; as=fetch; crossorigin
+
+/embed/:id
+  Link: </api/manga/:id>; rel=preload; as=fetch; crossorigin
+
+# Content-hashed files never change.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable

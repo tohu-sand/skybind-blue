@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { getFrameStyles, getObjectPositionClass } from './frameStyles'
-import type { FrameVariant } from './frameTypes'
+import { getObjectPositionClass, type FrameVariant } from './frameStyles'
 
 export type ImagePage = {
   type: 'image'
@@ -10,12 +9,12 @@ export type ImagePage = {
 }
 
 type ImageFrameProps = {
-  image: ImagePage | null
+  image: ImagePage
   index: number
   revealed?: boolean
   onReveal?: () => void
   priority?: boolean
-  frame?: FrameVariant
+  frame: FrameVariant
   // Hold the request back while a higher-priority page is still loading.
   deferred?: boolean
   // Called once the image has loaded or failed.
@@ -28,14 +27,14 @@ export default function ImageFrame({
   revealed,
   onReveal,
   priority = false,
-  frame = 'single',
+  frame,
   deferred = false,
   onSettled,
 }: ImageFrameProps) {
   const [result, setResult] = useState<{
-    url: string | undefined
+    url: string
     status: 'loading' | 'loaded' | 'error'
-  }>({ url: image?.url, status: 'loading' })
+  }>({ url: image.url, status: 'loading' })
   const [retryCount, setRetryCount] = useState(0)
   // A started request is never taken back: unmounting the <img> would drop a
   // loaded image and blank the page when it is shown again.
@@ -44,7 +43,7 @@ export default function ImageFrame({
     setStarted(true)
   }
   const imgRef = useRef<HTMLImageElement | null>(null)
-  const url = image?.url
+  const url = image.url
   const status = result.url === url ? result.status : 'loading'
 
   useEffect(() => {
@@ -57,27 +56,18 @@ export default function ImageFrame({
   }, [url, retryCount, started])
 
   useEffect(() => {
-    if (url && status !== 'loading') {
+    if (status !== 'loading') {
       onSettled?.(url)
     }
   }, [url, status, onSettled])
 
-  const { frameClass, backgroundClass, placeholderClass } = getFrameStyles(frame)
   const objectPositionClass = getObjectPositionClass(frame)
-
-  if (!image) {
-    return (
-      <div className={`h-full w-full ${placeholderClass} ${frameClass}`} />
-    )
-  }
 
   const isBlurred = image.nsfw && !revealed
   const fetchPriority = priority ? 'high' : 'auto'
 
   return (
-    <div
-      className={`relative h-full w-full overflow-hidden ${backgroundClass} backdrop-blur-sm ${frameClass}`}
-    >
+    <div className="relative h-full w-full overflow-hidden backdrop-blur-sm">
       {started ? (
         <img
           key={`${image.url}:${retryCount}`}

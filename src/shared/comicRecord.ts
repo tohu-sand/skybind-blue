@@ -8,12 +8,17 @@ export const SERVICE_AUTH_AUD = 'did:web:skybind.blue#skybind_api'
 // Token scope for link management; this is not a published XRPC method.
 export const SERVICE_AUTH_LXM = 'blue.skybind.manageLink'
 
+// Client inputs and stored titles share this limit.
+export const MAX_TITLE_LENGTH = 100
+
+export type StartSide = 'right' | 'left'
+
 export type StrongRef = {
   uri: string
   cid: string
 }
 
-export type ComicSelfLabels = {
+type ComicSelfLabels = {
   $type: 'com.atproto.label.defs#selfLabels'
   values: { val: string }[]
 }
@@ -24,14 +29,14 @@ export type ComicRecord = {
   url: string
   posts?: StrongRef[]
   title?: string
-  startSide?: 'right' | 'left'
+  startSide?: StartSide
   language?: string
   labels?: ComicSelfLabels
   pageCount?: number
   createdAt: string
 }
 
-export const POST_URI_PATTERN = /^at:\/\/(did:[^/]+)\/app\.bsky\.feed\.post\/([^/?#]+)$/
+const POST_URI_PATTERN = /^at:\/\/(did:[^/]+)\/app\.bsky\.feed\.post\/([^/?#]+)$/
 
 export const comicRecordUri = (did: string, rkey: string) =>
   `at://${did}/${COMIC_COLLECTION}/${rkey}`

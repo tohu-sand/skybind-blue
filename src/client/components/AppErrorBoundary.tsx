@@ -6,7 +6,7 @@ const RELOAD_GUARD_MS = 30_000
 // Deployments can invalidate chunk URLs; import errors vary by browser.
 const isChunkLoadError = (error: unknown) =>
   error instanceof Error &&
-  /dynamically imported module|Importing a module script failed|Unable to preload CSS|Loading chunk/i.test(
+  /dynamically imported module|Importing a module script failed|is not a valid JavaScript MIME type|Unable to preload CSS|Loading chunk/i.test(
     error.message,
   )
 

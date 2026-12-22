@@ -12,23 +12,19 @@ import {
   buildLoopbackClientId,
   type OAuthSession,
 } from '@atproto/oauth-client-browser'
-import { Agent } from '@atproto/api'
 
 type AuthStatus = 'loading' | 'authenticated' | 'anonymous' | 'error'
 
 type AuthProfile = {
-  did: string
   handle?: string
-  displayName?: string
-  avatar?: string
 }
 
 type AuthContextValue = {
-  client: BrowserOAuthClient | null
   session: OAuthSession | null
   profile: AuthProfile | null
   status: AuthStatus
   error: string | null
+  signingIn: boolean
   // OAuth return path; null for logins without a destination and restored sessions.
   postLoginPath: string | null
   signIn: (options?: { returnTo?: string }) => Promise<void>
@@ -76,12 +72,18 @@ const getCallbackMode = () => {
   return null
 }
 
+// The library's sync dispose() throws; use the async disposer.
+const disposeClient = (client: BrowserOAuthClient | null) => {
+  void client?.[Symbol.asyncDispose]().catch(() => undefined)
+}
+
 export function BskyAuthProvider({ children }: { children: ReactNode }) {
   const [client, setClient] = useState<BrowserOAuthClient | null>(null)
   const [session, setSession] = useState<OAuthSession | null>(null)
   const [profile, setProfile] = useState<AuthProfile | null>(null)
   const [status, setStatus] = useState<AuthStatus>('loading')
   const [error, setError] = useState<string | null>(null)
+  const [signingIn, setSigningIn] = useState(false)
   const [postLoginPath, setPostLoginPath] = useState<string | null>(null)
 
   useEffect(() => {
@@ -126,7 +128,7 @@ export function BskyAuthProvider({ children }: { children: ReactNode }) {
       }
 
       if (!alive || !localClient) {
-        localClient?.dispose()
+        disposeClient(localClient)
         return
       }
 
@@ -157,7 +159,7 @@ export function BskyAuthProvider({ children }: { children: ReactNode }) {
 
     return () => {
       alive = false
-      localClient?.dispose()
+      disposeClient(localClient)
     }
   }, [])
 
@@ -168,24 +170,8 @@ export function BskyAuthProvider({ children }: { children: ReactNode }) {
     }
 
     let alive = true
-    const agent = new Agent(session)
     const publicApi = getEnv('VITE_BSKY_PUBLIC_API', 'https://public.api.bsky.app')
-    const applyProfile = (data: {
-      did?: string
-      handle?: string
-      displayName?: string
-      avatar?: string
-    }) => {
-      const normalizedHandle =
-        data.handle && data.handle.startsWith('did:') ? undefined : data.handle
-      setProfile({
-        did: data.did || session.did,
-        handle: normalizedHandle,
-        displayName: data.displayName,
-        avatar: data.avatar,
-      })
-    }
-    const fetchPublicProfile = async () => {
+    const fetchProfile = async () => {
       const response = await fetch(
         `${publicApi}/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(
           session.did,
@@ -193,39 +179,17 @@ export function BskyAuthProvider({ children }: { children: ReactNode }) {
         { headers: { Accept: 'application/json' } },
       )
       if (!response.ok) {
-        throw new Error('Failed to fetch profile')
-      }
-      const data = (await response.json()) as {
-        did?: string
-        handle?: string
-        displayName?: string
-        avatar?: string
-      }
-      if (!alive) {
         return
       }
-      applyProfile(data)
-    }
-
-    agent
-      .getProfile({ actor: session.did })
-      .then((res) => {
-        if (!alive) {
-          return
-        }
-        applyProfile(res.data)
-      })
-      .catch(() => {
-        fetchPublicProfile().catch(() => {
-          if (!alive) {
-            return
-          }
-          setProfile({
-            did: session.did,
-            handle: undefined,
-          })
+      const data = (await response.json()) as { handle?: string }
+      if (alive) {
+        setProfile({
+          handle: data.handle?.startsWith('did:') ? undefined : data.handle,
         })
-      })
+      }
+    }
+    // The handle is only a label; pages show a placeholder without it.
+    fetchProfile().catch(() => undefined)
 
     return () => {
       alive = false
@@ -234,16 +198,33 @@ export function BskyAuthProvider({ children }: { children: ReactNode }) {
 
   const signIn = useCallback(
     async (options?: { returnTo?: string }) => {
+      // Without a client, only a reload can retry initialization.
       if (!client) {
+        window.location.reload()
         return
       }
+      setError(null)
+      setStatus((prev) => (prev === 'error' ? 'anonymous' : prev))
+      setSigningIn(true)
       const entryway = getEnv('VITE_BSKY_ENTRYWAY', 'https://bsky.social')
-      await client.signIn(
-        entryway,
-        options?.returnTo
-          ? { state: JSON.stringify({ returnTo: options.returnTo }) }
-          : undefined,
-      )
+      try {
+        await client.signIn(
+          entryway,
+          options?.returnTo
+            ? { state: JSON.stringify({ returnTo: options.returnTo }) }
+            : undefined,
+        )
+      } catch (err) {
+        // The library rejects this way when the user returns from the login page.
+        if (err instanceof Error && err.message === 'User navigated back') {
+          return
+        }
+        console.error('sign-in failed', err)
+        setError('ログインを開始できませんでした。時間をおいて再度お試しください。')
+        setStatus('error')
+      } finally {
+        setSigningIn(false)
+      }
     },
     [client],
   )
@@ -252,7 +233,11 @@ export function BskyAuthProvider({ children }: { children: ReactNode }) {
     if (!client || !session) {
       return
     }
-    await client.revoke(session.sub)
+    try {
+      await client.revoke(session.sub)
+    } catch (err) {
+      console.error('session revoke failed', err)
+    }
     setSession(null)
     setProfile(null)
     setStatus('anonymous')
@@ -260,16 +245,16 @@ export function BskyAuthProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo(
     () => ({
-      client,
       session,
       profile,
       status,
       error,
+      signingIn,
       postLoginPath,
       signIn,
       signOut,
     }),
-    [client, session, profile, status, error, postLoginPath, signIn, signOut],
+    [session, profile, status, error, signingIn, postLoginPath, signIn, signOut],
   )
 
   return <BskyAuthContext.Provider value={value}>{children}</BskyAuthContext.Provider>

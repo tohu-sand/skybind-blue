@@ -1,23 +1,27 @@
 import { Agent } from '@atproto/api'
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
   COMIC_COLLECTION,
+  parseComicRecordUri,
   parsePostUri,
-  type StrongRef,
+  type StartSide,
 } from '../../shared/comicRecord'
+import { StartSidePicker, TitleInput } from '../components/ComicFields'
+import LoadingDots from '../components/LoadingDots'
 import StatusScreen from '../components/StatusScreen'
 import { useBskyAuth } from '../hooks/useBskyAuth'
 import useDocumentTitle from '../hooks/useDocumentTitle'
 import { toBskyPostUrl } from '../utils/mangaReader'
 import {
   completeLink,
+  generateLink,
+  getComicRecord,
   getServiceAuthHeader,
+  isRecordNotFound,
   putComicRecord,
   withRetry,
 } from '../utils/skybindApi'
-
-type StartSide = 'right' | 'left'
 
 type ManagedLink = {
   id: string
@@ -30,17 +34,6 @@ type ManagedLink = {
   viewerUrl: string
 }
 
-type GenerateApiResponse = {
-  id: string
-  viewerUrl: string
-  rootUri?: string
-  rootCid?: string | null
-  posts?: StrongRef[]
-  pageCount?: number
-  sensitiveSelfLabels?: string[]
-  error?: string
-}
-
 type Feedback = {
   id: string
   kind: 'error' | 'notice'
@@ -49,13 +42,13 @@ type Feedback = {
 
 type RecordCheckStatus = 'checking' | 'exists' | 'none' | 'unknown'
 
-const MAX_TITLE_LENGTH = 100
-
 const PUBLIC_API =
   (import.meta.env.VITE_BSKY_PUBLIC_API as string | undefined) ??
   'https://public.api.bsky.app'
 // app.bsky.feed.getPosts accepts at most 25 URIs per call.
 const GET_POSTS_BATCH = 25
+const LIST_RECORDS_LIMIT = 100
+const LIST_RECORDS_MAX_PAGES = 10
 
 type EmbedImageView = { thumb?: string; thumbnail?: string; fullsize?: string }
 type EmbedView = {
@@ -84,6 +77,76 @@ const firstImageFromEmbed = (embed: EmbedView | undefined): string | null => {
 const toMessage = (err: unknown, fallback: string) =>
   err instanceof Error && err.message ? err.message : fallback
 
+const listLinks = async (authHeader: string): Promise<ManagedLink[]> => {
+  const response = await fetch('/api/manage/links', {
+    headers: { Authorization: authHeader },
+  })
+  const data = (await response.json().catch(() => null)) as
+    | { links?: ManagedLink[]; error?: string }
+    | null
+  if (!response.ok || !data?.links) {
+    throw new Error(data?.error || 'リンク一覧の取得に失敗しました。')
+  }
+  return data.links
+}
+
+// Pending links have no post URI, so the record key is unknown.
+const findListedRecord = async (
+  agent: Agent,
+  did: string,
+  viewerUrl: string,
+): Promise<{ rkey: string; cid: string } | null> => {
+  let cursor: string | undefined
+  for (let page = 0; page < LIST_RECORDS_MAX_PAGES; page += 1) {
+    const { data } = await agent.com.atproto.repo.listRecords({
+      repo: did,
+      collection: COMIC_COLLECTION,
+      limit: LIST_RECORDS_LIMIT,
+      cursor,
+    })
+    const record = data.records.find((item) => item.value.url === viewerUrl)
+    if (record) {
+      const parsed = parseComicRecordUri(record.uri)
+      if (!parsed) {
+        throw new Error('Invalid comic record URI')
+      }
+      return { rkey: parsed.rkey, cid: record.cid }
+    }
+    if (!data.cursor) {
+      return null
+    }
+    cursor = data.cursor
+  }
+  throw new Error('Too many comic records to search')
+}
+
+// Links to the same post share an rkey; url identifies the link that owns the record.
+const findLinkRecord = async (
+  agent: Agent,
+  did: string,
+  link: ManagedLink,
+): Promise<{ rkey: string; cid?: string } | null> => {
+  const rkey = parsePostUri(link.originalPostUri)?.rkey
+  if (!rkey) {
+    return findListedRecord(agent, did, link.viewerUrl)
+  }
+  try {
+    const { data } = await agent.com.atproto.repo.getRecord({
+      repo: did,
+      collection: COMIC_COLLECTION,
+      rkey,
+    })
+    return (data.value as { url?: unknown }).url === link.viewerUrl
+      ? { rkey, cid: data.cid }
+      : null
+  } catch (err) {
+    if (isRecordNotFound(err)) {
+      return null
+    }
+    throw err
+  }
+}
+
 const formatDate = (seconds?: number) => {
   if (!seconds) {
     return ''
@@ -96,7 +159,7 @@ const formatDate = (seconds?: number) => {
 }
 
 export default function ManageLinks() {
-  const { session, profile, status, error, signIn, signOut } = useBskyAuth()
+  const { session, profile, status, error, signingIn, signIn, signOut } = useBskyAuth()
   const navigate = useNavigate()
   const [links, setLinks] = useState<ManagedLink[] | null>(null)
   const [listError, setListError] = useState<string | null>(null)
@@ -114,18 +177,10 @@ export default function ManageLinks() {
   // Allow link-only deletion when the PDS record cannot be deleted.
   const [recordDeleteFailedId, setRecordDeleteFailedId] = useState<string | null>(null)
   const [recordDeleteConfirming, setRecordDeleteConfirming] = useState(false)
-  // Shared ids: only one edit panel is open at a time.
-  const editTitleId = useId()
-  const editSideLabelId = useId()
 
   useDocumentTitle('リンク管理')
 
-  const rawHandle = profile?.handle?.toLowerCase()
-  const handleLabel = rawHandle
-    ? rawHandle.startsWith('@')
-      ? rawHandle
-      : `@${rawHandle}`
-    : '@unknown'
+  const handleLabel = `@${profile?.handle?.toLowerCase() || 'unknown'}`
 
   const fetchLinks = useCallback(async () => {
     if (!session) {
@@ -134,17 +189,7 @@ export default function ManageLinks() {
     setListError(null)
     try {
       const agent = new Agent(session)
-      const authHeader = await getServiceAuthHeader(agent)
-      const response = await fetch('/api/manage/links', {
-        headers: { Authorization: authHeader },
-      })
-      const data = (await response.json().catch(() => null)) as
-        | { links?: ManagedLink[]; error?: string }
-        | null
-      if (!response.ok || !data?.links) {
-        throw new Error(data?.error || 'リンク一覧の取得に失敗しました。')
-      }
-      setLinks(data.links)
+      setLinks(await listLinks(await getServiceAuthHeader(agent)))
     } catch (err) {
       setListError(toMessage(err, 'リンク一覧の取得に失敗しました。'))
     }
@@ -170,42 +215,37 @@ export default function ManageLinks() {
       return
     }
     wanted.forEach((uri) => attemptedThumbs.current.add(uri))
-    let alive = true
-    const run = async () => {
+    const loadBatch = async (chunk: string[]) => {
       const found: Record<string, string> = {}
-      for (let i = 0; i < wanted.length; i += GET_POSTS_BATCH) {
-        const chunk = wanted.slice(i, i + GET_POSTS_BATCH)
-        const params = chunk
-          .map((uri) => `uris=${encodeURIComponent(uri)}`)
-          .join('&')
-        try {
-          const response = await fetch(
-            `${PUBLIC_API}/xrpc/app.bsky.feed.getPosts?${params}`,
-            { headers: { Accept: 'application/json' } },
-          )
-          if (!response.ok) {
-            continue
-          }
-          const data = (await response.json()) as {
-            posts?: { uri: string; embed?: EmbedView }[]
-          }
-          for (const post of data.posts ?? []) {
-            const image = firstImageFromEmbed(post.embed)
-            if (image) {
-              found[post.uri] = image
-            }
-          }
-        } catch {
-          // Thumbnail failures must not prevent link management.
+      const params = chunk
+        .map((uri) => `uris=${encodeURIComponent(uri)}`)
+        .join('&')
+      try {
+        const response = await fetch(
+          `${PUBLIC_API}/xrpc/app.bsky.feed.getPosts?${params}`,
+          { headers: { Accept: 'application/json' } },
+        )
+        if (!response.ok) {
+          return
         }
+        const data = (await response.json()) as {
+          posts?: { uri: string; embed?: EmbedView }[]
+        }
+        for (const post of data.posts ?? []) {
+          const image = firstImageFromEmbed(post.embed)
+          if (image) {
+            found[post.uri] = image
+          }
+        }
+      } catch {
+        // Thumbnail failures must not prevent link management.
       }
-      if (alive && Object.keys(found).length) {
+      if (Object.keys(found).length) {
         setThumbs((prev) => ({ ...prev, ...found }))
       }
     }
-    run()
-    return () => {
-      alive = false
+    for (let i = 0; i < wanted.length; i += GET_POSTS_BATCH) {
+      loadBatch(wanted.slice(i, i + GET_POSTS_BATCH))
     }
   }, [links])
 
@@ -231,30 +271,18 @@ export default function ManageLinks() {
     setEditingId(null)
     setFeedback(null)
     setRecordDeleteFailedId(null)
-    const rkey = parsePostUri(link.originalPostUri)?.rkey
-    if (!session || !rkey) {
-      setRecordCheck({ id: link.id, status: 'none' })
+    if (!session) {
       return
     }
     // Check the PDS before confirming deletion; D1's record CID may be stale.
     setRecordCheck({ id: link.id, status: 'checking' })
     const agent = new Agent(session)
-    agent.com.atproto.repo
-      .getRecord({ repo: session.did, collection: COMIC_COLLECTION, rkey })
-      .then(() => {
+    findLinkRecord(agent, session.did, link)
+      .then((record): RecordCheckStatus => (record ? 'exists' : 'none'))
+      .catch((): RecordCheckStatus => 'unknown')
+      .then((status) => {
         setRecordCheck((prev) =>
-          prev?.id === link.id ? { id: link.id, status: 'exists' } : prev,
-        )
-      })
-      .catch((err: unknown) => {
-        const code = (err as { error?: string }).error
-        const message = err instanceof Error ? err.message : ''
-        const notFound =
-          code === 'RecordNotFound' || /could not locate record/i.test(message)
-        setRecordCheck((prev) =>
-          prev?.id === link.id
-            ? { id: link.id, status: notFound ? 'none' : 'unknown' }
-            : prev,
+          prev?.id === link.id ? { id: link.id, status } : prev,
         )
       })
   }
@@ -270,67 +298,52 @@ export default function ManageLinks() {
       const trimmedTitle = editTitle.trim()
 
       setBusyLabel('スレッドを確認中...')
-      const authHeader = await getServiceAuthHeader(agent)
-      const response = await fetch('/api/manga/generate', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: authHeader,
-        },
-        body: JSON.stringify({
-          postUrl: link.originalPostUri,
-          title: trimmedTitle || undefined,
-          startSide: editStartSide,
-        }),
+      const { response, data } = await generateLink(agent, {
+        postUrl: link.originalPostUri,
+        title: trimmedTitle || undefined,
+        startSide: editStartSide,
       })
-      const data = (await response.json().catch(() => null)) as
-        | GenerateApiResponse
-        | null
       if (!response.ok || !data) {
         throw new Error(data?.error || 'スレッドの確認に失敗しました。')
       }
-      if (data.id !== link.id || !data.rootUri || !data.rootCid) {
+      if (
+        (data.id !== link.id && !data.reused) ||
+        data.rootUri !== link.originalPostUri ||
+        !data.rootCid
+      ) {
         throw new Error('リンクとスレッドの対応が確認できませんでした。')
       }
 
-      // Preserve fields that the form does not manage.
-      let language: string | undefined
-      let createdAt: string | undefined
-      const rkey = parsePostUri(data.rootUri)?.rkey
-      if (rkey) {
-        try {
-          const existing = await agent.com.atproto.repo.getRecord({
-            repo: session.did,
-            collection: COMIC_COLLECTION,
-            rkey,
-          })
-          const value = existing.data.value as {
-            language?: unknown
-            createdAt?: unknown
-          }
-          if (typeof value.language === 'string') {
-            language = value.language
-          }
-          if (typeof value.createdAt === 'string') {
-            createdAt = value.createdAt
-          }
-        } catch {
-          // Missing or unreadable records use the defaults for a new record.
+      // Another link answered for this post; make sure this one still exists.
+      if (data.id !== link.id) {
+        const current = await listLinks(await getServiceAuthHeader(agent))
+        if (!current.some((item) => item.id === link.id)) {
+          throw new Error('リンクが見つかりませんでした。')
         }
       }
+
+      // Preserve fields that the form does not manage.
+      const existing = await withRetry(() =>
+        getComicRecord(agent, session.did, data.rootUri as string),
+      ).catch((err: unknown) => {
+        console.error('comic record read failed', err)
+        throw new Error(
+          '既存のレコードを確認できませんでした。時間をおいて再度お試しください。',
+        )
+      })
 
       setBusyLabel('レコードを書き込み中...')
       const record = await withRetry(() =>
         putComicRecord(agent, session.did, {
           subject: { uri: data.rootUri as string, cid: data.rootCid as string },
-          url: data.viewerUrl,
+          url: link.viewerUrl,
           posts: data.posts,
           title: trimmedTitle || undefined,
           startSide: editStartSide,
-          language,
+          language: existing?.language,
           labelValues: data.sensitiveSelfLabels,
           pageCount: data.pageCount,
-          createdAt,
+          createdAt: existing?.createdAt,
         }),
       )
 
@@ -401,7 +414,7 @@ export default function ManageLinks() {
         const code = (err as { error?: string }).error
         if (code === 'InvalidSwap') {
           throw new Error(
-            'レコードが別の場所で更新されています。ページを再読み込みして、もう一度お試しください。',
+            'レコードが別の場所で更新されています。ページを再読み込みし、解消しない場合は一度保存してから、もう一度お試しください。',
           )
         }
         throw err
@@ -457,25 +470,26 @@ export default function ManageLinks() {
 
       // Delete the record first to avoid leaving it pointing at a deleted link.
       if (!options?.skipRecord) {
-        const rkey = parsePostUri(link.originalPostUri)?.rkey
-        if (rkey) {
-          setBusyLabel('レコードを削除中...')
-          try {
+        setBusyLabel('レコードを削除中...')
+        try {
+          const record = await findLinkRecord(agent, session.did, link)
+          if (record) {
             await agent.com.atproto.repo.deleteRecord({
               repo: session.did,
               collection: COMIC_COLLECTION,
-              rkey,
+              rkey: record.rkey,
+              swapRecord: record.cid,
             })
-          } catch (err) {
-            console.error('comic record delete failed', err)
-            setRecordDeleteFailedId(link.id)
-            setFeedback({
-              id: link.id,
-              kind: 'error',
-              text: 'Blueskyアカウント上のレコード削除に失敗しました。再試行するか、「リンクのみ削除」を選んでください。',
-            })
-            return
           }
+        } catch (err) {
+          console.error('comic record delete failed', err)
+          setRecordDeleteFailedId(link.id)
+          setFeedback({
+            id: link.id,
+            kind: 'error',
+            text: 'Blueskyアカウント上のレコード削除に失敗しました。再試行するか、「リンクのみ削除」を選んでください。',
+          })
+          return
         }
       }
 
@@ -491,7 +505,9 @@ export default function ManageLinks() {
       const data = (await response.json().catch(() => null)) as
         | { ok?: boolean; error?: string }
         | null
-      if (!response.ok || !data?.ok) {
+      // A JSON 404 means the link is already gone.
+      const alreadyDeleted = response.status === 404 && data !== null
+      if (!alreadyDeleted && (!response.ok || !data?.ok)) {
         throw new Error(data?.error || 'リンクの削除に失敗しました。')
       }
 
@@ -514,47 +530,29 @@ export default function ManageLinks() {
   if (status === 'loading') {
     return (
       <StatusScreen title="Checking login" subtitle="Bluesky認証を確認しています。">
-        <div className="mt-6 flex items-center justify-center gap-2">
-          <span className="h-2 w-2 rounded-full bg-accent animate-breath" />
-          <span
-            className="h-2 w-2 rounded-full bg-accent/70 animate-breath"
-            style={{ animationDelay: '180ms' }}
-          />
-          <span
-            className="h-2 w-2 rounded-full bg-accent/40 animate-breath"
-            style={{ animationDelay: '360ms' }}
-          />
-        </div>
-      </StatusScreen>
-    )
-  }
-
-  if (status === 'error') {
-    return (
-      <StatusScreen title="Login error" subtitle={error || '認証に失敗しました。'}>
-        <button
-          type="button"
-          onClick={() => navigate('/')}
-          className="mt-6 rounded-full bg-ink px-6 py-2 text-xs font-semibold uppercase tracking-[0.3em] text-paper"
-        >
-          戻る
-        </button>
+        <LoadingDots />
       </StatusScreen>
     )
   }
 
   if (!session) {
+    const failed = status === 'error'
     return (
       <StatusScreen
-        title="リンク管理"
-        subtitle="作成したリンクの管理には、Blueskyでのログインが必要です。"
+        title={failed ? 'Login error' : 'リンク管理'}
+        subtitle={
+          failed
+            ? error || '認証に失敗しました。'
+            : '作成したリンクの管理には、Blueskyでのログインが必要です。'
+        }
       >
         <button
           type="button"
           onClick={() => signIn({ returnTo: '/manage' })}
-          className="mt-6 rounded-full bg-ink px-6 py-3 text-xs font-semibold uppercase tracking-[0.3em] text-paper shadow transition hover:bg-ink/90"
+          disabled={signingIn}
+          className="mt-6 rounded-full bg-ink px-6 py-3 text-xs font-semibold uppercase tracking-[0.3em] text-paper shadow transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-70"
         >
-          Blueskyでログイン
+          {signingIn ? 'Connecting...' : 'Blueskyでログイン'}
         </button>
         <div className="mt-4 text-xs text-ink/60">
           <Link
@@ -644,7 +642,7 @@ export default function ManageLinks() {
                 >
                   <div className="flex flex-wrap items-center gap-2">
                   {link.title ? (
-                    <span className="text-sm font-semibold text-ink/85">
+                    <span className="text-sm font-semibold text-ink/85 [overflow-wrap:anywhere]">
                       {link.title}
                     </span>
                   ) : (
@@ -691,16 +689,14 @@ export default function ManageLinks() {
                   </div>
 
                 <div className="mt-3 flex flex-wrap gap-2">
-                    {!isPending ? (
-                      <a
-                        href={link.viewerUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="rounded-full border border-ink/10 bg-white/70 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.25em] text-ink/70"
-                      >
-                        リーダーを開く
-                      </a>
-                    ) : null}
+                    <a
+                      href={link.viewerUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="rounded-full border border-ink/10 bg-white/70 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.25em] text-ink/70"
+                    >
+                      リーダーを開く
+                    </a>
                     {!isPending && postUrl ? (
                       <a
                         href={postUrl}
@@ -715,6 +711,7 @@ export default function ManageLinks() {
                       <button
                         type="button"
                         disabled={anyBusy}
+                        aria-expanded={editing}
                         onClick={() => (editing ? closePanels() : openEdit(link))}
                         className="rounded-full border border-ink/10 bg-white/70 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.25em] text-ink/70 disabled:cursor-not-allowed disabled:opacity-50"
                       >
@@ -724,6 +721,7 @@ export default function ManageLinks() {
                     <button
                       type="button"
                       disabled={anyBusy}
+                      aria-expanded={confirming}
                       onClick={() => (confirming ? closePanels() : openConfirm(link))}
                       className="rounded-full border border-accent/30 bg-white/70 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.25em] text-accent/80 disabled:cursor-not-allowed disabled:opacity-50"
                     >
@@ -733,7 +731,7 @@ export default function ManageLinks() {
 
                   {isPending ? (
                     <div className="mt-2 text-[11px] text-ink/45">
-                      作成が完了しなかったリンクです。削除できます。
+                      確定処理が未完了のリンクです。ポスト済みの場合は、リンクを開くと自動で再試行します。
                     </div>
                   ) : null}
 
@@ -742,52 +740,18 @@ export default function ManageLinks() {
                       <div className="text-xs font-semibold uppercase tracking-[0.3em] text-ink/50">
                         {link.recordCid ? 'レコードの編集' : 'レコードの作成'}
                       </div>
-                      <label
-                        htmlFor={editTitleId}
-                        className="mt-3 block text-sm font-semibold text-ink/80"
-                      >
-                        作品タイトル（任意）
-                      </label>
-                      <input
-                        id={editTitleId}
-                        type="text"
-                        value={editTitle}
-                        maxLength={MAX_TITLE_LENGTH}
-                        disabled={busy}
-                        onChange={(event) => setEditTitle(event.target.value)}
-                        placeholder="未入力でも保存できます"
-                        className="mt-2 w-full rounded-2xl border border-ink/10 bg-paper/80 px-4 py-3 text-sm shadow-sm focus:border-ink/40 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-                      />
-                      <div
-                        id={editSideLabelId}
-                        className="mt-3 text-sm font-semibold text-ink/80"
-                      >
-                        1ページ目の位置
-                      </div>
-                      <div
-                        role="group"
-                        aria-labelledby={editSideLabelId}
-                        className="mt-2 flex gap-2"
-                      >
-                        {([
-                          ['left', '左ページから'],
-                          ['right', '右ページから'],
-                        ] as const).map(([side, label]) => (
-                          <button
-                            key={side}
-                            type="button"
-                            disabled={busy}
-                            aria-pressed={editStartSide === side}
-                            onClick={() => setEditStartSide(side)}
-                            className={`rounded-full px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.25em] transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                              editStartSide === side
-                                ? 'bg-ink text-paper'
-                                : 'border border-ink/10 bg-paper/70 text-ink/70'
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
+                      <div className="mt-3 space-y-3">
+                        <TitleInput
+                          value={editTitle}
+                          onChange={setEditTitle}
+                          placeholder="未入力でも保存できます"
+                          disabled={busy}
+                        />
+                        <StartSidePicker
+                          value={editStartSide}
+                          onChange={setEditStartSide}
+                          disabled={busy}
+                        />
                       </div>
                       <div className="mt-3 text-[11px] leading-relaxed text-ink/50">
                         {link.recordCid
@@ -870,7 +834,7 @@ export default function ManageLinks() {
                         ) : check === 'exists' ? (
                           <li>・Blueskyアカウント上のレコードも削除されます</li>
                         ) : check === 'none' ? (
-                          <li>・レコードはないため、削除されるのはリンクのみです</li>
+                          <li>・このリンクのレコードはないため、削除されるのはリンクのみです</li>
                         ) : (
                           <li>
                             ・レコードの有無を確認できませんでした（存在する場合は一緒に削除されます）

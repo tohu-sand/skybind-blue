@@ -1,10 +1,11 @@
+import type { StartSide } from '../../shared/comicRecord'
 import type { ReaderPage } from '../components/Reader'
 
 export type MangaResponse = {
   id: string
   title?: string
   pages: string[]
-  startSide: 'right' | 'left'
+  startSide: StartSide
   originalPostUri: string
   hasSensitive: boolean
   author: {
@@ -47,14 +48,6 @@ export const readErrorMessage = async (response: Response) => {
   return 'サーバーの応答が不正です。'
 }
 
-const extractActorFromAtUri = (uri: string) => {
-  if (!uri.startsWith('at://')) {
-    return ''
-  }
-  const parts = uri.split('/').filter(Boolean)
-  return parts.length >= 2 ? parts[1] : ''
-}
-
 export const toBskyPostUrl = (uri: string, actor: string) => {
   if (!uri) {
     return ''
@@ -74,6 +67,10 @@ export const toBskyPostUrl = (uri: string, actor: string) => {
 }
 
 export const buildReaderPages = (data: MangaResponse): ReaderPage[] => {
+  if (!data.pages.length) {
+    return []
+  }
+
   const imagePages = data.pages.map((url, index) => ({
     type: 'image' as const,
     url,
@@ -81,21 +78,19 @@ export const buildReaderPages = (data: MangaResponse): ReaderPage[] => {
     nsfw: Boolean(data.hasSensitive),
   }))
 
-  const fallbackActor = extractActorFromAtUri(data.originalPostUri)
-  const actor = data.author.handle || data.author.did || fallbackActor
-  const name =
-    data.author.displayName || data.author.handle || data.author.did || 'Unknown author'
+  const { did, displayName, avatar } = data.author
+  // The AppView returns this placeholder when a handle fails verification.
+  const handle = data.author.handle === 'handle.invalid' ? undefined : data.author.handle
 
-  const authorPage = actor || data.author.displayName
-    ? {
-        type: 'author' as const,
-        name,
-        handle: actor,
-        avatar: data.author.avatar || '',
-        url: actor ? `https://bsky.app/profile/${actor}` : '',
-        firstPostUrl: toBskyPostUrl(data.originalPostUri, actor),
-      }
-    : null
-
-  return authorPage ? [...imagePages, authorPage] : imagePages
+  return [
+    ...imagePages,
+    {
+      type: 'author',
+      name: displayName || handle || did,
+      handle,
+      avatar,
+      url: `https://bsky.app/profile/${did}`,
+      firstPostUrl: toBskyPostUrl(data.originalPostUri, did),
+    },
+  ]
 }

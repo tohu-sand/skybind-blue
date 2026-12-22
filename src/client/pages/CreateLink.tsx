@@ -1,4 +1,4 @@
-import { Agent, RichText } from '@atproto/api'
+import { Agent, AppBskyRichtextFacet, RichText } from '@atproto/api'
 import {
   useEffect,
   useId,
@@ -9,19 +9,26 @@ import {
   type FormEvent,
 } from 'react'
 import { useNavigate } from 'react-router-dom'
-import type { StrongRef } from '../../shared/comicRecord'
+import type { StartSide, StrongRef } from '../../shared/comicRecord'
+import ChoiceGroup from '../components/ChoiceGroup'
+import { StartSidePicker, TitleInput } from '../components/ComicFields'
+import LoadingDots from '../components/LoadingDots'
 import ManageGearLink from '../components/ManageGearLink'
 import StatusScreen from '../components/StatusScreen'
 import { useBskyAuth } from '../hooks/useBskyAuth'
 import useDocumentTitle from '../hooks/useDocumentTitle'
 import useWakeLock from '../hooks/useWakeLock'
-import { compressForBluesky } from '../utils/blueskyImage'
+import { compressForBluesky, isSupportedImage } from '../utils/blueskyImage'
 import { toBskyPostUrl } from '../utils/mangaReader'
 import {
   RETRY_LIMIT,
   completeLink,
+  createPost,
+  generateLink,
+  getComicRecord,
   getErrorStatus,
   getServiceAuthHeader,
+  isSessionEnded,
   putComicRecord,
   withRetry,
 } from '../utils/skybindApi'
@@ -32,20 +39,10 @@ type GenerateResponse = {
   pending?: boolean
 }
 
-type GenerateApiResponse = GenerateResponse & {
-  rootUri?: string
-  rootCid?: string | null
-  posts?: StrongRef[]
-  pageCount?: number
-  sensitiveSelfLabels?: string[]
-  reused?: boolean
-}
-
 type UploadResult = GenerateResponse & {
   postUrl?: string
 }
 
-type StartSide = 'right' | 'left'
 type ContentRating = 'all' | 'r18'
 type PostSplit = 'cover' | 'flat'
 
@@ -76,6 +73,7 @@ type TimingEntry = {
 // Match the 10-character link ID so the preview's grapheme count is accurate.
 const PREVIEW_VIEWER_URL = 'https://skybind.blue/v/xxxxxxxxxx'
 const MAX_UPLOAD_FILES = 500
+const BLOB_RETRY_LIMIT = 5
 // Gallery authoring uses a soft limit of 10; the schema permits 20.
 const IMAGES_PER_POST = 10
 // The images embed supports at most 4 images.
@@ -92,6 +90,9 @@ const PREVIEW_PAIR_COLORS = [
 
 const fileKey = (file: File) =>
   `${file.webkitRelativePath || file.name}:${file.size}:${file.lastModified}`
+
+const isSystemFile = (file: File) =>
+  file.name.startsWith('.') || /^(thumbs\.db|desktop\.ini)$/i.test(file.name)
 
 const formatBytes = (bytes: number) => {
   if (bytes < 1024) {
@@ -137,7 +138,7 @@ const getErrorCode = (err: unknown) => {
 const formatUploadError = (err: unknown) => {
   const status = getErrorStatus(err)
   const code = getErrorCode(err)
-  if (status === 401 || status === 403) {
+  if (status === 401 || status === 403 || isSessionEnded(err)) {
     return '認証が切れています。ログインし直してください。'
   }
   if (code === 'BlobTooLarge') {
@@ -169,7 +170,10 @@ const sortComicFiles = (files: File[]) =>
     const aIndex = extractOrderNumber(a.name)
     const bIndex = extractOrderNumber(b.name)
     if (aIndex === bIndex) {
-      return a.name.localeCompare(b.name)
+      return (
+        a.name.localeCompare(b.name, undefined, { numeric: true }) ||
+        a.name.localeCompare(b.name)
+      )
     }
     return aIndex - bIndex
   })
@@ -195,20 +199,6 @@ const getPairIndex = (pageIndex: number, startSide: StartSide) => {
     return pageIndex === 0 ? 0 : Math.floor((pageIndex - 1) / 2) + 1
   }
   return Math.floor(pageIndex / 2)
-}
-
-const isAllowedImage = (file: File) => {
-  const type = file.type.toLowerCase()
-  if (type === 'image/png' || type === 'image/jpeg' || type === 'image/webp') {
-    return true
-  }
-  const name = file.name.toLowerCase()
-  return (
-    name.endsWith('.png') ||
-    name.endsWith('.jpg') ||
-    name.endsWith('.jpeg') ||
-    name.endsWith('.webp')
-  )
 }
 
 const getEntryFromItem = (item: DataTransferItem) => {
@@ -269,11 +259,12 @@ const getFilesFromDataTransfer = async (dataTransfer: DataTransfer) => {
   return grouped.flat()
 }
 
-const MAX_TITLE_LENGTH = 100
 const RECORD_FAILURE_NOTICE =
   'リンクは作成されましたが、Blueskyアカウントへのレコード記録に失敗しました。リンク自体は利用できます。'
 const RECORD_VERIFY_NOTICE =
   'リンクは作成されましたが、レコードの検証が完了していません。リンク自体は利用できます。'
+const LINK_PENDING_NOTICE =
+  'リンクは作成されましたが、確定処理が未完了です。リンクを開くと自動で再試行します。'
 
 const buildPostText = ({
   body,
@@ -296,73 +287,6 @@ const buildPostText = ({
   }
   lines.push(`(${index + 1}/${total})`)
   return lines.join('\n')
-}
-
-const TitleInput = ({
-  value,
-  onChange,
-  disabled = false,
-}: {
-  value: string
-  onChange: (value: string) => void
-  disabled?: boolean
-}) => {
-  const id = useId()
-  return (
-    <div>
-      <label htmlFor={id} className="block text-sm font-semibold text-ink/80">
-        作品タイトル（任意）
-      </label>
-      <input
-        id={id}
-        type="text"
-        value={value}
-        maxLength={MAX_TITLE_LENGTH}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.value)}
-        placeholder="未入力でも作成できます"
-        className="mt-2 w-full rounded-2xl border border-ink/10 bg-paper/80 px-4 py-3 text-sm shadow-sm focus:border-ink/40 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-      />
-    </div>
-  )
-}
-
-const StartSidePicker = ({
-  value,
-  onChange,
-  disabled = false,
-}: {
-  value: StartSide
-  onChange: (value: StartSide) => void
-  disabled?: boolean
-}) => {
-  const labelId = useId()
-  return (
-    <div>
-      <div id={labelId} className="text-sm font-semibold text-ink/80">1ページ目の位置</div>
-      <div role="group" aria-labelledby={labelId} className="mt-2 flex gap-2">
-        {([
-          ['left', '左ページから'],
-          ['right', '右ページから'],
-        ] as const).map(([side, label]) => (
-          <button
-            key={side}
-            type="button"
-            disabled={disabled}
-            aria-pressed={value === side}
-            onClick={() => onChange(side)}
-            className={`rounded-full px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.25em] transition disabled:cursor-not-allowed disabled:opacity-50 ${
-              value === side
-                ? 'bg-ink text-paper'
-                : 'border border-ink/10 bg-paper/70 text-ink/70'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-    </div>
-  )
 }
 
 const PostSplitPicker = ({
@@ -397,27 +321,16 @@ const PostSplitPicker = ({
           5枚以上が入ったポストはBlueskyでカルーセル表示になります。
         </div>
       ) : null}
-      <div role="group" aria-labelledby={labelId} className="mt-2 flex gap-2">
-        {([
+      <ChoiceGroup
+        labelledBy={labelId}
+        options={[
           ['cover', '1枚にする'],
           ['flat', '複数枚にする'],
-        ] as const).map(([split, label]) => (
-          <button
-            key={split}
-            type="button"
-            disabled={disabled}
-            aria-pressed={value === split}
-            onClick={() => onChange(split)}
-            className={`rounded-full px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.25em] transition disabled:cursor-not-allowed disabled:opacity-50 ${
-              value === split
-                ? 'bg-ink text-paper'
-                : 'border border-ink/10 bg-paper/70 text-ink/70'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
+        ]}
+        value={value}
+        onChange={onChange}
+        disabled={disabled}
+      />
     </div>
   )
 }
@@ -435,27 +348,16 @@ const ContentRatingPicker = ({
   return (
     <div>
       <div id={labelId} className="text-sm font-semibold text-ink/80">内容区分</div>
-      <div role="group" aria-labelledby={labelId} className="mt-2 flex gap-2">
-        {([
+      <ChoiceGroup
+        labelledBy={labelId}
+        options={[
           ['all', '全年齢'],
           ['r18', '成人向け'],
-        ] as const).map(([rating, label]) => (
-          <button
-            key={rating}
-            type="button"
-            disabled={disabled}
-            aria-pressed={value === rating}
-            onClick={() => onChange(rating)}
-            className={`rounded-full px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.25em] transition disabled:cursor-not-allowed disabled:opacity-50 ${
-              value === rating
-                ? 'bg-ink text-paper'
-                : 'border border-ink/10 bg-paper/70 text-ink/70'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
+        ]}
+        value={value}
+        onChange={onChange}
+        disabled={disabled}
+      />
       <div className="mt-2 text-[11px] text-ink/50">
         R-18はBlueskyの成人向けラベル(porn)を付けて投稿します。
       </div>
@@ -476,12 +378,12 @@ export default function CreateLink() {
   const [linkResult, setLinkResult] = useState<GenerateResponse | null>(null)
   const [linkLoading, setLinkLoading] = useState(false)
   const [linkError, setLinkError] = useState<string | null>(null)
-  const [uploadFiles, setUploadFiles] = useState<File[]>([])
   const [uploadText, setUploadText] = useState('')
   const [previewItems, setPreviewItems] = useState<PreviewItem[]>([])
   const previewItemsRef = useRef<PreviewItem[]>([])
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const uploadTextRef = useRef<HTMLTextAreaElement | null>(null)
+  const uploadAlertRef = useRef<HTMLDivElement | null>(null)
   const debugClickRef = useRef<{ count: number; lastAt: number }>({
     count: 0,
     lastAt: 0,
@@ -500,6 +402,7 @@ export default function CreateLink() {
   const [uploading, setUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState<number | null>(null)
   const [uploadError, setUploadError] = useState<string | null>(null)
+  const [uploadAttempt, setUploadAttempt] = useState(0)
   const [uploadStatus, setUploadStatus] = useState<string | null>(null)
   const [embedOpen, setEmbedOpen] = useState(false)
   const modeLabelId = useId()
@@ -508,22 +411,15 @@ export default function CreateLink() {
 
   useDocumentTitle('リンク作成')
 
-  const rawHandle = profile?.handle?.toLowerCase()
-  const handleLabel = rawHandle
-    ? rawHandle.startsWith('@')
-      ? rawHandle
-      : `@${rawHandle}`
-    : '@unknown'
+  const handleLabel = `@${profile?.handle?.toLowerCase() || 'unknown'}`
 
-  const totalPosts = useMemo(
-    () => chunkForPosts(uploadFiles, postSplit).length,
-    [uploadFiles, postSplit],
-  )
-  const previewTotal = Math.max(totalPosts, 1)
   const previewChunks = useMemo(
     () => chunkForPosts(previewItems, postSplit),
     [previewItems, postSplit],
   )
+  const uploadFiles = previewItems.map((item) => item.file)
+  const totalPosts = previewChunks.length
+  const previewTotal = Math.max(totalPosts, 1)
   const postTextLength = useMemo(() => {
     const text = buildPostText({
       body: uploadText,
@@ -536,36 +432,17 @@ export default function CreateLink() {
 
   useEffect(() => {
     if (status === 'anonymous') {
-      navigate('/')
+      navigate('/', { replace: true })
     }
   }, [navigate, status])
 
   useEffect(() => {
-    setLinkError(null)
-    setLinkNotice(null)
-    setUploadError(null)
-    setLinkResult(null)
-    setUploadResult(null)
-    setUploadStatus(null)
-    setUploadProgress(null)
-  }, [mode])
+    uploadAlertRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [uploadError, uploadAttempt])
 
   useEffect(() => {
     setEmbedOpen(false)
   }, [linkResult?.id, uploadResult?.id])
-
-  // Leaving mid-upload can interrupt the thread before the link is activated.
-  useEffect(() => {
-    if (!uploading) {
-      return
-    }
-    const handler = (event: BeforeUnloadEvent) => {
-      event.preventDefault()
-      event.returnValue = ''
-    }
-    window.addEventListener('beforeunload', handler)
-    return () => window.removeEventListener('beforeunload', handler)
-  }, [uploading])
 
   // A sleeping phone stalls the upload and can leave the thread half posted.
   useWakeLock(uploading)
@@ -607,19 +484,13 @@ export default function CreateLink() {
     }
   }
 
-  const handleUploadTextChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
-    setUploadText(event.target.value)
-    const element = uploadTextRef.current
-    if (!element) {
-      return
-    }
-    element.style.height = 'auto'
-    element.style.height = `${element.scrollHeight}px`
-  }
-
   const applyFiles = (files: File[], options?: { append?: boolean }) => {
-    const imageFiles = files.filter((file) => isAllowedImage(file))
-    const baseFiles = options?.append ? uploadFiles : []
+    // Dropped files arrive asynchronously, so read the current selection.
+    const currentItems = previewItemsRef.current
+    const imageFiles = files.filter(
+      (file) => isSupportedImage(file) && !isSystemFile(file),
+    )
+    const baseFiles = options?.append ? currentItems.map((item) => item.file) : []
     const mergedFiles = [...baseFiles, ...imageFiles]
     const seen = new Set<string>()
     const uniqueFiles: File[] = []
@@ -632,22 +503,26 @@ export default function CreateLink() {
       uniqueFiles.push(file)
     }
     const sortedFiles = sortComicFiles(uniqueFiles)
-    const existingUrlMap = new Map(previewItems.map((item) => [fileKey(item.file), item.url]))
+    const existingUrlMap = new Map(currentItems.map((item) => [fileKey(item.file), item.url]))
     const nextItems = sortedFiles.map((file) => ({
       file,
       url: existingUrlMap.get(fileKey(file)) ?? URL.createObjectURL(file),
     }))
     const nextKeys = new Set(nextItems.map((item) => fileKey(item.file)))
-    previewItems.forEach((item) => {
+    currentItems.forEach((item) => {
       if (!nextKeys.has(fileKey(item.file))) {
         URL.revokeObjectURL(item.url)
       }
     })
-    setUploadFiles(sortedFiles)
     previewItemsRef.current = nextItems
     setPreviewItems(nextItems)
     setUploadResult(null)
-    setUploadError(null)
+    const rejectedCount = files.filter(
+      (file) => !isSupportedImage(file) && !isSystemFile(file),
+    ).length
+    setUploadError(
+      rejectedCount ? `対応していない形式の${rejectedCount}件は追加していません。` : null,
+    )
     setCompressionLogs([])
   }
 
@@ -677,23 +552,11 @@ export default function CreateLink() {
     try {
       const trimmedTitle = comicTitle.trim()
       const agent = new Agent(session)
-      const authHeader = await getServiceAuthHeader(agent)
-      const response = await fetch('/api/manga/generate', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: authHeader,
-        },
-        body: JSON.stringify({
-          postUrl: postUrl.trim(),
-          title: trimmedTitle || undefined,
-          startSide,
-        }),
+      const { response, data } = await generateLink(agent, {
+        postUrl: postUrl.trim(),
+        title: trimmedTitle || undefined,
+        startSide,
       })
-
-      const data = (await response.json().catch(() => null)) as
-        | (GenerateApiResponse & { error?: string })
-        | null
       if (!response.ok || !data) {
         const message = data?.error || 'リンク作成に失敗しました。'
         throw new Error(`[${response.status}] ${message}`)
@@ -705,13 +568,21 @@ export default function CreateLink() {
       if (data.rootUri && data.rootCid) {
         let record: { uri: string; cid: string } | null = null
         try {
+          // A reused link keeps fields that this form leaves blank or does not manage.
+          const existing = data.reused
+            ? await withRetry(() =>
+                getComicRecord(agent, session.did, data.rootUri as string),
+              )
+            : null
           record = await withRetry(() =>
             putComicRecord(agent, session.did, {
               subject: { uri: data.rootUri as string, cid: data.rootCid as string },
               url: data.viewerUrl,
               posts: data.posts,
-              title: trimmedTitle || undefined,
+              title: trimmedTitle || (existing ? existing.title : data.title),
               startSide,
+              language: existing?.language,
+              createdAt: existing?.createdAt,
               labelValues: data.sensitiveSelfLabels,
               pageCount: data.pageCount,
             }),
@@ -751,12 +622,13 @@ export default function CreateLink() {
     if (uploading) {
       return
     }
+    // The browser empties dataTransfer once the event handler yields.
+    const droppedFiles = Array.from(event.dataTransfer.files ?? [])
     try {
       const list = await getFilesFromDataTransfer(event.dataTransfer)
       applyFiles(list, { append: true })
     } catch {
-      const list = Array.from(event.dataTransfer.files ?? [])
-      applyFiles(list, { append: true })
+      applyFiles(droppedFiles, { append: true })
     }
   }
 
@@ -766,7 +638,6 @@ export default function CreateLink() {
 
   const handleClearFiles = () => {
     previewItems.forEach((item) => URL.revokeObjectURL(item.url))
-    setUploadFiles([])
     previewItemsRef.current = []
     setPreviewItems([])
     setUploadResult(null)
@@ -777,6 +648,7 @@ export default function CreateLink() {
   const handleStartNewUpload = () => {
     handleClearFiles()
     setUploadText('')
+    setComicTitle('')
   }
 
   const handleStartNewLink = () => {
@@ -795,6 +667,7 @@ export default function CreateLink() {
 
   const handleUpload = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    setUploadAttempt((prev) => prev + 1)
     setUploadError(null)
     setUploadResult(null)
     setUploadStatus(null)
@@ -825,6 +698,10 @@ export default function CreateLink() {
       setUploadError(
         `投稿テキストが長すぎます。（${firstPostRichText.graphemeLength}/300文字）短くしてください。`,
       )
+      return
+    }
+    if (firstPostRichText.length > 3000) {
+      setUploadError('投稿テキストのデータ量が大きすぎます。絵文字を減らしてください。')
       return
     }
 
@@ -859,6 +736,22 @@ export default function CreateLink() {
       const percent = Math.min(100, Math.round((completedSteps / totalSteps) * 100))
       setUploadProgress(percent)
     }
+
+    const postRefs: StrongRef[] = []
+
+    const orderedFiles = chunks.flat()
+    const compress = (file: File) =>
+      timed('画像圧縮', () => compressForBluesky(file, { skipCompression }))
+    // Compress one page ahead while the current page uploads.
+    let nextImage: ReturnType<typeof compress> | null = null
+    let fileIndex = 0
+
+    // Leaving the page mid-upload would interrupt the thread.
+    const warnBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', warnBeforeUnload)
 
     setUploadProgress(0)
     setUploading(true)
@@ -901,7 +794,6 @@ export default function CreateLink() {
           : null
       let root: { uri: string; cid: string } | null = null
       let parent: { uri: string; cid: string } | null = null
-      const postRefs: StrongRef[] = []
       let postedImageCount = 0
       const skippedFiles: string[] = []
       // Preserve the underlying error if every image upload fails.
@@ -913,19 +805,30 @@ export default function CreateLink() {
         const chunk = chunks[index]
         const images = []
         for (const file of chunk) {
+          const currentImage: ReturnType<typeof compress> = nextImage ?? compress(file)
+          nextImage = null
+          fileIndex += 1
           try {
-            const compressed = await timed('画像圧縮', () =>
-              compressForBluesky(file, { skipCompression }),
-            )
+            const compressed = await currentImage
+            const nextFile = orderedFiles[fileIndex]
+            if (nextFile) {
+              nextImage = compress(nextFile)
+              // The failure is handled when its own turn comes.
+              nextImage.catch(() => undefined)
+            }
             const encoding = compressed.blob.type || compressed.mime
+            // Wait out short outages, but not again for every image after a failure.
+            const retryLimit =
+              firstUploadError === null ? BLOB_RETRY_LIMIT : RETRY_LIMIT
             const blob = await timed('画像アップロード', () =>
               withRetry(
                 () => agent.uploadBlob(compressed.blob, { encoding }),
                 (attempt) => {
                   setUploadStatus(
-                    `ポスト中 ${index + 1}/${chunks.length} (再試行 ${attempt}/${RETRY_LIMIT})`,
+                    `ポスト中 ${index + 1}/${chunks.length} (再試行 ${attempt}/${retryLimit})`,
                   )
                 },
+                retryLimit,
               ),
             )
             images.push({
@@ -954,6 +857,10 @@ export default function CreateLink() {
               ])
             }
           } catch (err) {
+            // Every later request would fail too, so stop instead of dropping pages.
+            if (getErrorStatus(err) === 401 || isSessionEnded(err)) {
+              throw err
+            }
             console.error(`画像のアップロードに失敗: ${file.name}`, err)
             if (firstUploadError === null) {
               firstUploadError = err
@@ -983,8 +890,13 @@ export default function CreateLink() {
         })
         const richText = new RichText({ text })
         await timed('テキスト解析', () => richText.detectFacets(agent))
-        const facets =
-          richText.facets && richText.facets.length ? richText.facets : undefined
+        // An unresolved mention has an empty DID, which the PDS rejects.
+        const facets = richText.facets?.filter(
+          (facet) =>
+            !facet.features.some(
+              (feature) => AppBskyRichtextFacet.isMention(feature) && !feature.did,
+            ),
+        )
 
         const embed =
           images.length >= GALLERY_MIN_IMAGES
@@ -1002,7 +914,7 @@ export default function CreateLink() {
 
         const record: Parameters<typeof agent.post>[0] = {
           text: richText.text,
-          facets,
+          facets: facets?.length ? facets : undefined,
           langs: ['ja'],
           embed,
           via: POST_VIA,
@@ -1016,17 +928,13 @@ export default function CreateLink() {
           record.reply = { root, parent }
         }
 
-        const response = await timed('ポスト作成', () =>
-          withRetry(
-            () => agent.post(record),
-            (attempt) => {
-              setUploadStatus(
-                `ポスト中 ${index + 1}/${chunks.length} (再試行 ${attempt}/${RETRY_LIMIT})`,
-              )
-            },
-          ),
+        const ref = await timed('ポスト作成', () =>
+          createPost(agent, session.did, record, (attempt) => {
+            setUploadStatus(
+              `ポスト中 ${index + 1}/${chunks.length} (再試行 ${attempt}/${RETRY_LIMIT})`,
+            )
+          }),
         )
-        const ref = { uri: response.uri, cid: response.cid }
         if (!root) {
           root = ref
         }
@@ -1062,7 +970,7 @@ export default function CreateLink() {
       } catch (recordErr) {
         console.error('comic record write failed', recordErr)
       }
-      let completeResult: GenerateResponse
+      let completeResult: GenerateResponse | null = null
       let recordNotice: string | null = null
       if (recordRef) {
         const verifiedRef = recordRef
@@ -1077,21 +985,24 @@ export default function CreateLink() {
         } catch (completeErr) {
           console.error('record-based completion failed', completeErr)
           recordNotice = RECORD_VERIFY_NOTICE
+        }
+      } else {
+        recordNotice = RECORD_FAILURE_NOTICE
+      }
+      if (!completeResult) {
+        // The posts are already public, so a failed bind must not look like a failed upload.
+        try {
           completeResult = await timed('リンク紐づけ', () =>
             completeLink(
               { id: reserveData.id, postUrl: rootRef.uri },
               () => getServiceAuthHeader(agent),
             ),
           )
+        } catch (completeErr) {
+          console.error('link completion failed', completeErr)
+          recordNotice = LINK_PENDING_NOTICE
+          completeResult = { id: reserveData.id, viewerUrl, pending: true }
         }
-      } else {
-        recordNotice = RECORD_FAILURE_NOTICE
-        completeResult = await timed('リンク紐づけ', () =>
-          completeLink(
-            { id: reserveData.id, postUrl: rootRef.uri },
-            () => getServiceAuthHeader(agent),
-          ),
-        )
       }
       advanceProgress()
 
@@ -1115,7 +1026,12 @@ export default function CreateLink() {
         setUploadError(warnings.join('\n'))
       }
     } catch (err) {
-      setUploadError(formatUploadError(err))
+      const message = formatUploadError(err)
+      setUploadError(
+        postRefs.length
+          ? `${chunks.length}件中${postRefs.length}件はポスト済みです。再投稿する前にBlueskyで削除してください。${message}`
+          : message,
+      )
     } finally {
       if (debugEnabled && uploadTimerRef.current !== null) {
         setDebugUploadMs(Math.round(performance.now() - uploadTimerRef.current))
@@ -1128,6 +1044,9 @@ export default function CreateLink() {
           })),
         )
       }
+      window.removeEventListener('beforeunload', warnBeforeUnload)
+      // A retry must not start while this compression is still running.
+      await nextImage?.catch(() => undefined)
       setUploading(false)
       setUploadStatus(null)
       setUploadProgress(null)
@@ -1327,17 +1246,7 @@ export default function CreateLink() {
   if (status === 'loading') {
     return (
       <StatusScreen title="Checking login" subtitle="Bluesky認証を確認しています。">
-        <div className="mt-6 flex items-center justify-center gap-2">
-          <span className="h-2 w-2 rounded-full bg-accent animate-breath" />
-          <span
-            className="h-2 w-2 rounded-full bg-accent/70 animate-breath"
-            style={{ animationDelay: '180ms' }}
-          />
-          <span
-            className="h-2 w-2 rounded-full bg-accent/40 animate-breath"
-            style={{ animationDelay: '360ms' }}
-          />
-        </div>
+        <LoadingDots />
       </StatusScreen>
     )
   }
@@ -1384,7 +1293,7 @@ export default function CreateLink() {
             <button
               type="button"
               onClick={signOut}
-              disabled={uploading}
+              disabled={uploading || linkLoading}
               className="rounded-full border border-ink/10 bg-paper/70 px-4 py-2 text-[10px] font-semibold uppercase tracking-[0.3em] text-ink/70 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Logout
@@ -1396,31 +1305,17 @@ export default function CreateLink() {
           <div id={modeLabelId} className="text-sm font-semibold text-ink/80">
             漫画は？
           </div>
-          <div
-            role="group"
-            aria-labelledby={modeLabelId}
-            className="mt-2 flex flex-wrap gap-2"
-          >
-            {([
+          <ChoiceGroup
+            labelledBy={modeLabelId}
+            options={[
               ['link', 'ポスト済み！'],
               ['upload', 'これからポスト！'],
-            ] as const).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                disabled={uploading}
-                aria-pressed={mode === value}
-                onClick={() => setMode(value)}
-                className={`rounded-full px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.25em] transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                  mode === value
-                    ? 'bg-ink text-paper'
-                    : 'border border-ink/10 bg-paper/70 text-ink/70'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+            ]}
+            value={mode}
+            onChange={setMode}
+            disabled={uploading || linkLoading}
+            className="flex-wrap"
+          />
         </div>
 
         {mode === 'link' ? (
@@ -1469,15 +1364,21 @@ export default function CreateLink() {
                 placeholder="https://bsky.app/profile/.../post/..."
                 value={postUrl}
                 onChange={(event) => setPostUrl(event.target.value)}
-                className="w-full rounded-2xl border border-ink/10 bg-paper/80 px-4 py-3 text-sm shadow-sm focus:border-ink/40 focus:outline-none"
+                disabled={linkLoading}
+                className="w-full rounded-2xl border border-ink/10 bg-paper/80 px-4 py-3 text-sm shadow-sm focus:border-ink/40 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
                 required
               />
               <TitleInput
                 value={comicTitle}
                 onChange={setComicTitle}
+                placeholder="未入力でも作成できます"
                 disabled={linkLoading}
               />
-              <StartSidePicker value={startSide} onChange={setStartSide} />
+              <StartSidePicker
+                value={startSide}
+                onChange={setStartSide}
+                disabled={linkLoading}
+              />
               <button
                 type="submit"
                 disabled={linkLoading}
@@ -1499,8 +1400,9 @@ export default function CreateLink() {
 
             {(uploadError || error) && (
               <div
+                ref={uploadAlertRef}
                 role="alert"
-                className="mt-4 rounded-2xl border border-accent/30 bg-accent/10 px-4 py-3 text-sm text-accent"
+                className="mt-4 scroll-my-6 rounded-2xl border border-accent/30 bg-accent/10 px-4 py-3 text-sm text-accent whitespace-pre-line"
               >
                 {uploadError || error}
               </div>
@@ -1536,7 +1438,20 @@ export default function CreateLink() {
                 </button>
               </>
             ) : (
-            <form className="mt-6 space-y-4" onSubmit={handleUpload}>
+            <form
+              className="mt-6 space-y-4"
+              onSubmit={handleUpload}
+              onKeyDown={(event) => {
+                // Enter in the title must not publish the thread.
+                if (
+                  event.key === 'Enter' &&
+                  event.target instanceof HTMLInputElement &&
+                  event.target.type !== 'file'
+                ) {
+                  event.preventDefault()
+                }
+              }}
+            >
               <div>
                 <div className="text-sm font-semibold text-ink/80">画像ファイル</div>
                 <div
@@ -1622,6 +1537,8 @@ export default function CreateLink() {
                                         alt={item.file.name}
                                         className="h-full w-full object-contain"
                                         draggable={false}
+                                        loading="lazy"
+                                        decoding="async"
                                       />
                                       <span
                                         aria-hidden="true"
@@ -1732,7 +1649,7 @@ export default function CreateLink() {
                     aria-describedby={uploadTextCountId}
                     ref={uploadTextRef}
                     value={uploadText}
-                    onChange={handleUploadTextChange}
+                    onChange={(event) => setUploadText(event.target.value)}
                     placeholder="本文をここに入力しよう..."
                     rows={1}
                     disabled={uploading}
@@ -1748,6 +1665,7 @@ export default function CreateLink() {
               <TitleInput
                 value={comicTitle}
                 onChange={setComicTitle}
+                placeholder="未入力でも作成できます"
                 disabled={uploading}
               />
               <PostSplitPicker

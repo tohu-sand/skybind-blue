@@ -11,7 +11,7 @@ import { loadFonts } from '../fonts'
 import useMediaQuery from '../hooks/useMediaQuery'
 import AuthorFrame, { type AuthorPage } from './AuthorFrame'
 import ImageFrame, { type ImagePage } from './ImageFrame'
-import type { FrameVariant } from './frameTypes'
+import type { FrameVariant } from './frameStyles'
 
 export type ReaderPage = ImagePage | AuthorPage
 
@@ -40,6 +40,40 @@ const clamp = (value: number, min: number, max: number) =>
 // React 18 needs the string form; React 19 expects a boolean.
 const INERT = { inert: '' } as Record<string, string>
 
+// Inside a frame, vertical gestures must scroll the host page.
+const IS_FRAMED = window.self !== window.top
+
+// Pointer travel up to this distance counts as a tap, beyond it as a drag.
+const TAP_SLOP = 12
+
+// Up to this scale swipes still turn pages, above it they pan the zoomed page.
+const ZOOMED_SCALE = 1.1
+
+// After a fast pinch Safari can keep reporting an old scale, but the width is current.
+const isPageZoomed = () =>
+  document.documentElement.clientWidth / (window.visualViewport?.width ?? Infinity) > ZOOMED_SCALE
+
+const toViewIndex = (
+  logicalIndex: number,
+  pageCount: number,
+  isSpread: boolean,
+  startOnLeft: boolean,
+) => {
+  const safeIndex = clamp(logicalIndex, 0, Math.max(0, pageCount - 1))
+  if (!isSpread) {
+    return safeIndex
+  }
+  const viewIndex = safeIndex + (startOnLeft ? 1 : 0)
+  return viewIndex - (viewIndex % 2)
+}
+
+const getStartIndex = (
+  initialPage: number | undefined,
+  pageCount: number,
+  isSpread: boolean,
+  startOnLeft: boolean,
+) => toViewIndex((initialPage ?? 1) - 1, pageCount, isSpread, startOnLeft)
+
 export default function Reader({
   pages,
   startOnLeft = false,
@@ -52,7 +86,9 @@ export default function Reader({
   const reduceMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
   const isSpread =
     layout === 'spread' ? true : layout === 'single' ? false : isLandscape
-  const [index, setIndex] = useState(0)
+  const [index, setIndex] = useState(() =>
+    getStartIndex(initialPage, pages.length, isSpread, startOnLeft),
+  )
   const [nsfwRevealed, setNsfwRevealed] = useState(false)
   const leftStartSpread = isSpread && startOnLeft
   const preloadedRef = useRef<Set<string>>(new Set())
@@ -72,6 +108,7 @@ export default function Reader({
   const gestureRef = useRef<HTMLDivElement>(null)
   const [swipeOffset, setSwipeOffset] = useState(0)
   const [isAnimating, setIsAnimating] = useState(false)
+  const [isZoomed, setIsZoomed] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
   const resolvedBrand = brand === undefined ? { label: 'SkyBind', href: '/' } : brand
   const pointerState = useRef({
@@ -84,22 +121,34 @@ export default function Reader({
   useEffect(() => {
     const { body, documentElement } = document
     const previousBodyOverflow = body.style.overflow
-    const previousBodyOverscroll = body.style.overscrollBehavior
     const previousRootOverflow = documentElement.style.overflow
-    const previousRootOverscroll = documentElement.style.overscrollBehavior
 
     body.style.overflow = 'hidden'
-    body.style.overscrollBehavior = 'none'
     documentElement.style.overflow = 'hidden'
-    documentElement.style.overscrollBehavior = 'none'
 
     return () => {
       body.style.overflow = previousBodyOverflow
-      body.style.overscrollBehavior = previousBodyOverscroll
       documentElement.style.overflow = previousRootOverflow
-      documentElement.style.overscrollBehavior = previousRootOverscroll
     }
   }, [])
+
+  useEffect(() => {
+    if (IS_FRAMED) {
+      return undefined
+    }
+    const { body, documentElement } = document
+    const previousBodyOverscroll = body.style.overscrollBehavior
+    const previousRootOverscroll = documentElement.style.overscrollBehavior
+
+    // 'none' on the body also stops one-finger panning of the zoomed page.
+    body.style.overscrollBehavior = isZoomed ? 'auto' : 'none'
+    documentElement.style.overscrollBehavior = 'none'
+
+    return () => {
+      body.style.overscrollBehavior = previousBodyOverscroll
+      documentElement.style.overscrollBehavior = previousRootOverscroll
+    }
+  }, [isZoomed])
 
   const resetPointer = useCallback(() => {
     const pointerId = pointerState.current.pointerId
@@ -149,18 +198,12 @@ export default function Reader({
     cancelInteraction()
 
     setIndex((prev) => {
-      let logicalIndex: number
       if (resetPage) {
-        const safePage = typeof initialPage === 'number' && Number.isFinite(initialPage)
-          ? Math.floor(initialPage)
-          : 1
-        logicalIndex = clamp(safePage - 1, 0, Math.max(0, pages.length - 1))
-      } else {
-        // Remove the previous layout's leading blank page before reindexing.
-        logicalIndex = Math.max(0, prev - (previous.isSpread && previous.startOnLeft ? 1 : 0))
+        return getStartIndex(initialPage, pages.length, isSpread, startOnLeft)
       }
-      const viewIndex = logicalIndex + (leftStartSpread ? 1 : 0)
-      return clamp(isSpread ? viewIndex - (viewIndex % 2) : logicalIndex, 0, maxIndex)
+      // Remove the previous layout's leading blank page before reindexing.
+      const logicalIndex = prev - (previous.isSpread && previous.startOnLeft ? 1 : 0)
+      return toViewIndex(logicalIndex, pages.length, isSpread, startOnLeft)
     })
 
     if (resetPage) {
@@ -169,13 +212,24 @@ export default function Reader({
     }
 
     return cancelInteraction
-  }, [pages, initialPage, isSpread, startOnLeft, leftStartSpread, maxIndex, cancelInteraction])
+  }, [pages, initialPage, isSpread, startOnLeft, cancelInteraction])
 
   useEffect(() => {
     // Resizing changes swipe distances even when the layout mode stays the same.
     window.addEventListener('resize', cancelInteraction)
     return () => window.removeEventListener('resize', cancelInteraction)
   }, [cancelInteraction])
+
+  useEffect(() => {
+    const viewport = window.visualViewport
+    if (!viewport) {
+      return undefined
+    }
+    const update = () => setIsZoomed(isPageZoomed())
+    update()
+    viewport.addEventListener('resize', update)
+    return () => viewport.removeEventListener('resize', update)
+  }, [])
 
   const pageStep = isSpread ? 2 : 1
 
@@ -267,9 +321,10 @@ export default function Reader({
         ? (window as Window & { cancelIdleCallback: (id: number) => void }).cancelIdleCallback
         : (id: number) => window.clearTimeout(id)
 
-    const lookahead = isSpread ? 4 : 2
+    // Closer pages are already mounted.
+    const offsets = isSpread ? [4, 5] : [2]
     const id = schedule(() => {
-      for (let offset = 1; offset <= lookahead; offset += 1) {
+      for (const offset of offsets) {
         const page = getPageAt(index + offset)
         if (page?.type !== 'image') {
           continue
@@ -289,6 +344,13 @@ export default function Reader({
 
   const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (!pages.length || event.button !== 0) {
+      return
+    }
+    // The end of a pinch may not fire a resize event.
+    const zoomed = isPageZoomed()
+    setIsZoomed(zoomed)
+    // Touches pan the zoomed page, mouse clicks still turn it.
+    if (zoomed && event.pointerType !== 'mouse') {
       return
     }
     if (pointerState.current.pointerId !== null) {
@@ -314,7 +376,7 @@ export default function Reader({
     const dx = event.clientX - pointerState.current.startX
     const dy = event.clientY - pointerState.current.startY
 
-    if (!pointerState.current.isDragging && Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) {
+    if (!pointerState.current.isDragging && Math.abs(dx) > TAP_SLOP && Math.abs(dx) > Math.abs(dy)) {
       pointerState.current.isDragging = true
     }
 
@@ -340,7 +402,6 @@ export default function Reader({
     const dx = event.clientX - pointerState.current.startX
     const dy = event.clientY - pointerState.current.startY
     const swipeThreshold = Math.max(32, Math.min(80, rect.width * 0.08))
-    const tapThreshold = 12
 
     const wasDragging = pointerState.current.isDragging
     resetPointer()
@@ -360,7 +421,7 @@ export default function Reader({
       return
     }
 
-    if (Math.abs(dx) <= tapThreshold && Math.abs(dy) <= tapThreshold) {
+    if (Math.abs(dx) <= TAP_SLOP && Math.abs(dy) <= TAP_SLOP) {
       const x = event.clientX - rect.left
       navigate(x < rect.width / 2 ? 1 : -1, true)
     }
@@ -402,15 +463,15 @@ export default function Reader({
   const renderPage = (
     page: ReaderPage | null,
     viewIndex: number,
-    priority = false,
-    frame: FrameVariant = 'single',
-    deferred = false,
+    priority: boolean,
+    frame: FrameVariant,
+    deferred: boolean,
   ) => {
     if (!page) {
-      return <ImageFrame image={null} index={viewIndex} frame={frame} />
+      return null
     }
     if (page.type === 'author') {
-      return <AuthorFrame author={page} frame={frame} />
+      return <AuthorFrame author={page} />
     }
     const logicalIndex = toLogicalIndex(viewIndex)
     return (
@@ -440,6 +501,16 @@ export default function Reader({
           {resolvedBrand.label}
         </a>
       ) : null}
+      {/* Page turning for assistive technology; keyboard users have the arrow keys. */}
+      <button type="button" className="sr-only" tabIndex={-1} onClick={() => navigate(1, true)}>
+        次のページ
+      </button>
+      <button type="button" className="sr-only" tabIndex={-1} onClick={() => navigate(-1, true)}>
+        前のページ
+      </button>
+      <p role="status" className="sr-only">
+        {rangeLabel} / {pages.length}
+      </p>
       <div className="relative z-10 flex h-screen w-screen items-center justify-center p-2 sm:p-6">
         <div
           className="relative h-full w-full max-w-[1500px] select-none animate-soft-in"
@@ -450,7 +521,7 @@ export default function Reader({
           onPointerCancel={handlePointerCancel}
           onLostPointerCapture={handlePointerCancel}
           role="presentation"
-          style={{ touchAction: 'none' }}
+          style={{ touchAction: isZoomed ? 'auto' : IS_FRAMED ? 'pan-y pinch-zoom' : 'pinch-zoom' }}
         >
           {isSpread ? (
             <div className="h-full w-full overflow-hidden rounded-2xl border border-ink/10 bg-white/70 shadow-frame">
@@ -515,7 +586,7 @@ export default function Reader({
                           page,
                           viewIndex,
                           offset === 0,
-                          'swipe-right',
+                          'single',
                           offset !== 0 && !visibleSettled,
                         )}
                       </div>
@@ -526,7 +597,10 @@ export default function Reader({
             </div>
           )}
           {showPageIndicator ? (
-            <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 rounded-full bg-paper/70 px-4 py-1 text-[11px] uppercase tracking-[0.35em] text-ink/70 shadow-md backdrop-blur">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 rounded-full bg-paper/70 px-4 py-1 text-[11px] uppercase tracking-[0.35em] text-ink/70 shadow-md backdrop-blur"
+            >
               {rangeLabel} / {pages.length}
             </div>
           ) : null}

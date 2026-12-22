@@ -5,14 +5,14 @@ export const DID_DOC_CACHE_MAX = 100
 const DID_FETCH_TIMEOUT_MS = 5000
 const DID_DOC_MAX_BYTES = 64 * 1024
 
-export type VerificationMethod = {
+type VerificationMethod = {
   id?: string
   type?: string
   controller?: string
   publicKeyMultibase?: string
 }
 
-export type DidService = {
+type DidService = {
   id?: string
   type?: string
   serviceEndpoint?: unknown
@@ -24,7 +24,12 @@ export type DidDocument = {
   service?: DidService[]
 }
 
-const didDocCache = new Map<string, { doc: DidDocument; expires: number }>()
+// Distinguish temporary resolution failures from invalid identities.
+export class DidUnavailableError extends Error {}
+
+class BodyTooLargeError extends Error {}
+
+const didDocCache = new Map<string, { body: string; expires: number }>()
 
 const PLC_DID_PATTERN = /^did:plc:[a-z2-7]{24}$/
 const WEB_DID_PATTERN = /^did:web:[a-zA-Z0-9._%-]+$/
@@ -80,12 +85,12 @@ export const readBodyCapped = async (
   const declaredLength = Number(response.headers.get('content-length') ?? 0)
   if (declaredLength > maxBytes) {
     await response.body?.cancel().catch(() => {})
-    throw new Error(oversizeMessage)
+    throw new BodyTooLargeError(oversizeMessage)
   }
   if (!response.body) {
     const text = await response.text()
     if (text.length > maxBytes) {
-      throw new Error(oversizeMessage)
+      throw new BodyTooLargeError(oversizeMessage)
     }
     return text
   }
@@ -101,7 +106,7 @@ export const readBodyCapped = async (
       total += value.byteLength
       if (total > maxBytes) {
         controller.abort()
-        throw new Error(oversizeMessage)
+        throw new BodyTooLargeError(oversizeMessage)
       }
       chunks.push(value)
     }
@@ -117,7 +122,7 @@ export const readBodyCapped = async (
   return new TextDecoder().decode(merged)
 }
 
-export const didToDocumentUrl = (did: string): string => {
+const didToDocumentUrl = (did: string): string => {
   // DIDs are case-sensitive; reject invalid casing rather than normalize it.
   if (did !== did.toLowerCase()) {
     throw new Error('未対応のDID形式です。')
@@ -151,6 +156,15 @@ export const didToDocumentUrl = (did: string): string => {
   return url.toString()
 }
 
+// Treat network errors and timeouts as temporary, but not oversized bodies.
+const rejectFailedFetch = (err: unknown): never => {
+  if (err instanceof BodyTooLargeError) {
+    throw err
+  }
+  console.error('DID document fetch failed:', err)
+  throw new DidUnavailableError('DIDの解決に失敗しました。')
+}
+
 export const fetchDidDocument = async (
   did: string,
   options?: { force?: boolean },
@@ -158,7 +172,7 @@ export const fetchDidDocument = async (
   if (!options?.force) {
     const cached = didDocCache.get(did)
     if (cached && cached.expires > Date.now()) {
-      return { doc: cached.doc, fromCache: true }
+      return { doc: JSON.parse(cached.body) as DidDocument, fromCache: true }
     }
   }
 
@@ -173,18 +187,21 @@ export const fetchDidDocument = async (
       // Redirects could point to internal addresses.
       redirect: 'manual',
       signal: controller.signal,
-    })
+    }).catch(rejectFailedFetch)
     // Release the unread body on early rejection.
     if (!response.ok) {
       await response.body?.cancel().catch(() => {})
-      throw new Error(`DIDの解決に失敗しました。(${response.status})`)
+      const message = `DIDの解決に失敗しました。(${response.status})`
+      throw response.status === 429 || response.status >= 500
+        ? new DidUnavailableError(message)
+        : new Error(message)
     }
     body = await readBodyCapped(
       response,
       controller,
       DID_DOC_MAX_BYTES,
       'DIDドキュメントが大きすぎます。',
-    )
+    ).catch(rejectFailedFetch)
   } finally {
     clearTimeout(timer)
   }
@@ -199,6 +216,6 @@ export const fetchDidDocument = async (
       didDocCache.delete(oldest)
     }
   }
-  didDocCache.set(did, { doc, expires: Date.now() + DID_DOC_CACHE_TTL_MS })
+  didDocCache.set(did, { body, expires: Date.now() + DID_DOC_CACHE_TTL_MS })
   return { doc, fromCache: false }
 }

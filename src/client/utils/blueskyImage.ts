@@ -22,13 +22,13 @@ type CompressionCapabilities = {
   supportsOffscreenCanvas: boolean
 }
 
-export type CompressionStrategy =
+type CompressionStrategy =
   | 'full-resolution'
   | 'max-dimension'
   | 'scale-search'
   | 'passthrough'
 
-export type CompressedImage = {
+type CompressedImage = {
   blob: Blob
   width: number
   height: number
@@ -39,7 +39,6 @@ export type CompressedImage = {
   outputBytes: number
   strategy: CompressionStrategy
   quality: number
-  attempts: number
 }
 
 const defaultCapabilities: CompressionCapabilities = {
@@ -69,7 +68,7 @@ export const compressForBluesky = async (
   options?: { skipCompression?: boolean },
 ): Promise<CompressedImage> => {
   const passthroughCandidate =
-    options?.skipCompression || (file.size <= TARGET_BYTES && isDirectUploadType(file))
+    options?.skipCompression || (file.size <= TARGET_BYTES && isSupportedImage(file))
   if (passthroughCandidate) {
     const decoded = await decodeImage(file)
     decoded.close()
@@ -89,7 +88,6 @@ export const compressForBluesky = async (
         outputBytes: file.size,
         strategy: 'passthrough',
         quality: 1,
-        attempts: 0,
       }
     }
   }
@@ -162,7 +160,7 @@ const createTestPngBlob = () => {
   return new Blob([bytes], { type: 'image/png' })
 }
 
-const isDirectUploadType = (file: File) => {
+export const isSupportedImage = (file: File) => {
   const type = file.type.toLowerCase()
   if (type === 'image/png' || type === 'image/jpeg' || type === 'image/webp') {
     return true
@@ -313,7 +311,6 @@ const compressImage = async (
       outputBytes: best.blob.size,
       strategy,
       quality,
-      attempts,
     }
   } finally {
     decoded.close()

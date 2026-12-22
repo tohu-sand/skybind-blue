@@ -69,9 +69,9 @@ console.log('- idx_manga_author_created: ensured')
 
 // Reservations must stay pending even when the column default is 'active'.
 const fixed = d1(
-  "UPDATE manga_links SET state = 'pending' WHERE original_post_uri = 'pending' AND state != 'pending'",
+  "UPDATE manga_links SET state = 'pending' WHERE original_post_uri = 'pending' AND state != 'pending' RETURNING id",
 )
 console.log(
-  `- state backfill: ${fixed[0]?.meta?.changes ?? 0} pending row(s) corrected`,
+  `- state backfill: ${fixed[0]?.results?.length ?? 0} pending row(s) corrected`,
 )
 console.log('Migration complete.')

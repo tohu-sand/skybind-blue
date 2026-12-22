@@ -47,7 +47,7 @@ https://tohu-sand.com/blog/2025-12-23/
 
 ## 開発
 
-必要環境: Node.js 22、npm
+必要環境: Node.js 22.13以上、npm
 
 ```sh
 npm install

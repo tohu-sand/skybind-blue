@@ -8,12 +8,13 @@ const CONTACT_URL = 'https://forms.gle/6HF3vh6zowttYerc8'
 const REPOSITORY_URL = 'https://github.com/tohu-sand/skybind-blue'
 
 export default function Home() {
-  const { status, error, postLoginPath, signIn } = useBskyAuth()
+  const { status, error, signingIn, postLoginPath, signIn } = useBskyAuth()
   const navigate = useNavigate()
+  const connecting = status === 'loading' || signingIn
 
   useEffect(() => {
     if (status === 'authenticated') {
-      navigate(postLoginPath ?? '/create')
+      navigate(postLoginPath ?? '/create', { replace: true })
     }
   }, [navigate, status, postLoginPath])
 
@@ -39,17 +40,20 @@ export default function Home() {
         ※本サービスはポストを並べて表示するものであり、画像の保存や再アップロードは行っておりません。
       </div>
       {error ? (
-        <div className="mt-4 rounded-2xl border border-accent/30 bg-accent/10 px-4 py-3 text-sm text-accent">
+        <div
+          role="alert"
+          className="mt-4 rounded-2xl border border-accent/30 bg-accent/10 px-4 py-3 text-sm text-accent"
+        >
           {error}
         </div>
       ) : null}
       <button
         type="button"
         onClick={() => signIn()}
-        disabled={status === 'loading'}
+        disabled={connecting}
         className="mt-6 rounded-full bg-ink px-6 py-3 text-xs font-semibold uppercase tracking-[0.3em] text-paper shadow transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-70"
       >
-        {status === 'loading' ? 'Connecting...' : 'Blueskyでログイン'}
+        {connecting ? 'Connecting...' : 'Blueskyでログイン'}
       </button>
       <div className="mt-4 flex flex-col items-center gap-2 text-xs text-ink/60">
         <div className="flex items-center gap-3">

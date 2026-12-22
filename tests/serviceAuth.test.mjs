@@ -1,3 +1,4 @@
+import { p256 } from '@noble/curves/nist.js'
 import { secp256k1 } from '@noble/curves/secp256k1.js'
 import { base58 } from '@scure/base'
 import { createHash } from 'node:crypto'
@@ -12,8 +13,8 @@ const ISS = 'did:plc:abcdefghijklmnopqrstuvwx'
 
 const priv = secp256k1.utils.randomSecretKey()
 const pub = secp256k1.getPublicKey(priv)
-const toMultikey = (publicKey) =>
-  'z' + base58.encode(new Uint8Array([0xe7, 0x01, ...publicKey]))
+const toMultikey = (publicKey, prefix = [0xe7, 0x01]) =>
+  'z' + base58.encode(new Uint8Array([...prefix, ...publicKey]))
 
 const didDoc = {
   id: ISS,
@@ -51,11 +52,11 @@ const b64url = (bytes) =>
 const enc = (obj) => b64url(new TextEncoder().encode(JSON.stringify(obj)))
 const now = () => Math.floor(Date.now() / 1000)
 
-const signWith = (privateKey, h, p) => {
+const signWith = (privateKey, h, p, curve = secp256k1) => {
   const hash = new Uint8Array(
     createHash('sha256').update(new TextEncoder().encode(`${h}.${p}`)).digest(),
   )
-  let sig = secp256k1.sign(hash, privateKey, { prehash: false })
+  let sig = curve.sign(hash, privateKey, { prehash: false })
   return sig instanceof Uint8Array ? sig : sig.toBytes('compact')
 }
 
@@ -75,9 +76,10 @@ const makeJwt = (headerOverrides = {}, payloadOverrides = {}, opts = {}) => {
   }
   const h = enc(header)
   const p = enc(payload)
-  let sig = signWith(opts.priv ?? priv, h, p)
+  const curve = opts.curve ?? secp256k1
+  let sig = signWith(opts.priv ?? priv, h, p, curve)
   if (opts.highS) {
-    const n = secp256k1.Point.Fn.ORDER
+    const n = curve.Point.Fn.ORDER
     const r = sig.slice(0, 32)
     let s = BigInt('0x' + Buffer.from(sig.slice(32)).toString('hex'))
     s = n - s
@@ -127,7 +129,7 @@ await check('missing jti rejected', () => verify(makeJwt({}, { jti: undefined })
 await check('missing iat rejected', () => verify(makeJwt({}, { iat: undefined })), false)
 await check('exp=1e309 (Infinity) rejected', () => verify(makeJwt({}, { exp: 1e309 })), false)
 await check('exp 1 year out rejected', () => verify(makeJwt({}, { exp: now() + 31536000 })), false)
-await check('future iat rejected', () => verify(makeJwt({}, { iat: now() + 600 })), false)
+await check('future iat rejected', () => verify(makeJwt({}, { iat: now() + 600, exp: now() + 660 })), false, /iatが未来/)
 await check('expired token rejected', () => verify(makeJwt({}, { iat: now() - 600, exp: now() - 300 })), false)
 await check('exp <= iat rejected', () => verify(makeJwt({}, { iat: now(), exp: now() })), false)
 await check('wrong aud rejected', () => verify(makeJwt({}, { aud: 'did:web:evil.example' })), false)
@@ -136,6 +138,7 @@ await check('wrong lxm rejected', () => verify(makeJwt({}, { lxm: 'com.atproto.r
 await check('kid=#atproto accepted', () => verify(makeJwt({ kid: '#atproto' })), true)
 await check('fully-qualified kid rejected', () => verify(makeJwt({ kid: `${ISS}#atproto` })), false)
 await check('bad kid rejected', () => verify(makeJwt({ kid: '#evil' })), false)
+await check('crit header rejected', () => verify(makeJwt({ crit: ['exp'] })), false, /未対応のJWTヘッダー/)
 await check('alg=none rejected', () => verify(makeJwt({ alg: 'none' })), false)
 await check('alg=ES256 with k256 key rejected', () => verify(makeJwt({ alg: 'ES256' })), false)
 await check('tampered payload rejected', () => {
@@ -183,6 +186,52 @@ await check(
   () => constraintCase('badtype', (m) => (m.type = 'EcdsaSecp256k1VerificationKey2019')),
   false,
 )
+
+{
+  const started = performance.now()
+  await check(
+    'oversized signing key rejected before decoding',
+    () => constraintCase('hugekey', (m) => (m.publicKeyMultibase = 'z'.repeat(60000))),
+    false,
+    /署名鍵の形式が不正/,
+  )
+  const elapsed = performance.now() - started
+  await check('oversized signing key rejected quickly', async () => {
+    if (elapsed > 5000) throw new Error(`${elapsed}ms`)
+  }, true)
+}
+
+console.log('--- ES256 (P-256) keys ---')
+{
+  const p256Priv = p256.utils.randomSecretKey()
+  const es256Case = (name, opts = {}) => {
+    const iss = `did:plc:${name.padEnd(24, 'x')}`
+    const doc = {
+      id: iss,
+      verificationMethod: [
+        {
+          id: `${iss}#atproto`,
+          type: 'Multikey',
+          controller: iss,
+          publicKeyMultibase: toMultikey(p256.getPublicKey(p256Priv), [0x80, 0x24]),
+        },
+      ],
+    }
+    fetchOverride = () => new Response(JSON.stringify(doc), { status: 200 })
+    return verify(
+      makeJwt({ alg: 'ES256' }, { iss }, { priv: p256Priv, curve: p256, ...opts }),
+    ).finally(() => {
+      fetchOverride = null
+    })
+  }
+  await check('ES256 token accepted', () => es256Case('pkey'), true)
+  await check(
+    'ES256 high-S signature rejected',
+    () => es256Case('pkeyhighs', { highS: true }),
+    false,
+    /署名の検証に失敗/,
+  )
+}
 
 console.log('--- SSRF guards (no network call may escape) ---')
 const ssrfCases = [
@@ -298,11 +347,15 @@ await check('slow body aborted by timeout (~5s)', async () => {
     return new Response(stream, { status: 200 })
   }
   try {
-    await verify(makeJwt({}, { iss: WEB_ISS, jti: 'slow-' + Math.random() }))
+    await requireServiceAuth(
+      `Bearer ${makeJwt({}, { iss: WEB_ISS, jti: 'slow-' + Math.random() })}`,
+      LXM,
+      null,
+    )
   } finally {
     fetchOverride = null
   }
-}, false)
+}, false, /時間をおいて/)
 
 console.log('--- replay prevention ---')
 const seen = new Set()
@@ -330,7 +383,61 @@ await check('first use accepted', async () => {
   if (did !== ISS) throw new Error('wrong did')
 }, true)
 await check('replay of same token rejected', () => requireServiceAuth(`Bearer ${token}`, LXM, db), false, /再利用/)
+await check('same jti from another issuer accepted', async () => {
+  const iss = 'did:plc:jtiscopexxxxxxxxxxxxxxxx'
+  const doc = {
+    id: iss,
+    verificationMethod: [
+      { ...didDoc.verificationMethod[0], id: `${iss}#atproto`, controller: iss },
+    ],
+  }
+  await requireServiceAuth(`Bearer ${makeJwt({}, { jti: 'shared' })}`, LXM, db)
+  fetchOverride = () => new Response(JSON.stringify(doc), { status: 200 })
+  try {
+    await requireServiceAuth(`Bearer ${makeJwt({}, { iss, jti: 'shared' })}`, LXM, db)
+  } finally {
+    fetchOverride = null
+  }
+}, true)
 await check('missing Authorization rejected', () => requireServiceAuth(undefined, LXM, db), false)
+
+console.log('--- DID resolution failure status ---')
+const failingStream = () =>
+  new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.error(new Error('reset'))
+      },
+    }),
+    { status: 200 },
+  )
+const statusCases = [
+  ['network error', () => Promise.reject(new TypeError('network down')), 503],
+  ['body stream error', failingStream, 503],
+  ['upstream 503', () => new Response('x', { status: 503 }), 503],
+  ['upstream 429', () => new Response('x', { status: 429 }), 503],
+  ['upstream 404', () => new Response('x', { status: 404 }), 401],
+  ['redirect', () => new Response(null, { status: 302 }), 401],
+  ['malformed document', () => new Response('x', { status: 200 }), 401],
+  ['oversized document', () => new Response('x'.repeat(70 * 1024), { status: 200 }), 401],
+]
+for (const [name, respond, status] of statusCases) {
+  await check(`${name} -> ${status}, jti unused`, async () => {
+    const jtiCount = seen.size
+    const iss = 'did:plc:unavailablexxxxxxxxxxxxx'
+    fetchOverride = respond
+    let err = null
+    try {
+      await requireServiceAuth(`Bearer ${makeJwt({}, { iss })}`, LXM, db)
+    } catch (caught) {
+      err = caught
+    } finally {
+      fetchOverride = null
+    }
+    if (err?.status !== status) throw new Error(`status ${err?.status}`)
+    if (seen.size !== jtiCount) throw new Error('jti consumed')
+  }, true)
+}
 
 console.log('--- key rotation (dedicated DID: earlier bad-signature cases')
 console.log('    already consumed the shared DID\'s refetch-cooldown slot) ---')
@@ -375,6 +482,78 @@ await check('NEW-key token accepted via cache bypass', () => verify(rotJwt(priv2
   }
 }
 fetchOverride = null
+
+console.log('--- forced refetch outcome during the cooldown ---')
+{
+  const realNow = Date.now
+  let clockOffset = 0
+  Date.now = () => realNow() + clockOffset
+  const outage = () => Promise.reject(new TypeError('network down'))
+  const notFound = () => new Response('x', { status: 404 })
+  // Cache a document holding the old key, then publish the new one.
+  const rotate = async (iss) => {
+    const docWith = (publicKey) => () =>
+      Response.json({
+        id: iss,
+        verificationMethod: [
+          {
+            id: `${iss}#atproto`,
+            type: 'Multikey',
+            controller: iss,
+            publicKeyMultibase: toMultikey(publicKey),
+          },
+        ],
+      })
+    fetchOverride = docWith(pub)
+    await requireServiceAuth(`Bearer ${makeJwt({}, { iss })}`, LXM, db)
+    return docWith(secp256k1.getPublicKey(priv2))
+  }
+  const attempt = (name, iss, privateKey, respond, status, fetches) =>
+    check(`${name} -> ${status}, fetches: ${fetches}`, async () => {
+      fetchOverride = respond
+      const before = fetchCount
+      let actual = 200
+      try {
+        await requireServiceAuth(
+          `Bearer ${makeJwt({}, { iss }, { priv: privateKey })}`,
+          LXM,
+          db,
+        )
+      } catch (err) {
+        actual = err?.status
+      }
+      const used = fetchCount - before
+      if (actual !== status || used !== fetches) {
+        throw new Error(`status ${actual}, fetches ${used}`)
+      }
+    }, true)
+  const badPriv = secp256k1.utils.randomSecretKey()
+  try {
+    const iss = 'did:plc:outagerotationxxxxxxxxxx'
+    const healthy = await rotate(iss)
+    await attempt('rotated key during an outage', iss, priv2, outage, 503, 1)
+    await attempt('retry inside the cooldown', iss, priv2, healthy, 503, 0)
+    await attempt('cached key inside the cooldown', iss, priv, outage, 200, 0)
+    clockOffset += 61 * 1000
+    await attempt('retry after the cooldown', iss, priv2, healthy, 200, 1)
+    await attempt('bad signature after recovery', iss, badPriv, healthy, 401, 0)
+
+    const goneIss = 'did:plc:outagethengonexxxxxxxxxx'
+    await rotate(goneIss)
+    await attempt('outage before a permanent failure', goneIss, priv2, outage, 503, 1)
+    clockOffset += 61 * 1000
+    await attempt('permanent refetch failure', goneIss, priv2, notFound, 401, 1)
+    await attempt('retry after a permanent failure', goneIss, priv2, notFound, 401, 0)
+
+    const badIss = 'did:plc:badsignaturexxxxxxxxxxxx'
+    const badHealthy = await rotate(badIss)
+    await attempt('bad signature, healthy directory', badIss, badPriv, badHealthy, 401, 1)
+    await attempt('bad signature retried in the cooldown', badIss, badPriv, badHealthy, 401, 0)
+  } finally {
+    Date.now = realNow
+    fetchOverride = null
+  }
+}
 
 // A separate DID ensures the wrong-key test starts without a cached document.
 const ISS2 = 'did:plc:bbcdefghijklmnopqrstuvwx'

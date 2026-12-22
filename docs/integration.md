@@ -29,13 +29,13 @@ SkyBindは、Blueskyのセルフリプライで連なった画像付きポスト
     "cid": "bafyrei..."
   },
   "url": "https://skybind.blue/v/f3AwfKihYN",   // リーダーURL
-  "posts": [                      // 任意: 作成時点のページ順スナップショット
+  "posts": [                      // 任意: 最終更新時点のページ順スナップショット
     { "uri": "at://...", "cid": "bafyrei..." }
   ],
   "title": "作品タイトル",         // 任意
   "startSide": "left",            // 任意: 見開き時の1ページ目の位置 right | left
   "language": "ja",               // 任意
-  "pageCount": 22,                // 任意: 作成時点の画像枚数
+  "pageCount": 22,                // 任意: 最終更新時点の画像枚数
   "labels": {                     // 任意: 作品全体の自己ラベル
     "$type": "com.atproto.label.defs#selfLabels",
     "values": [{ "val": "porn" }]
@@ -93,11 +93,11 @@ SkyBind名義のボタンとして表示する場合は、`url`のoriginが`http
 
 ## ページの並び
 
-`posts`は作成時点のスナップショットです。各ポストのembed
+`posts`はレコードの最終更新時点のスナップショットです。各ポストのembed
 （`app.bsky.embed.images` / `app.bsky.embed.gallery`）の画像を掲載順に並べます。
 画像はレコードに複製されません。
 
-`posts`がない場合や、レコード作成後に続きが投稿された場合は、
+`posts`がない場合や、レコードの最終更新後に続きが投稿された場合は、
 `subject`から同一作者のセルフリプライをたどってページを収集します。
 
 `startSide`は見開き時の1ページ目の位置で、読み進める方向とは別の値です。
@@ -106,6 +106,7 @@ SkyBind名義のボタンとして表示する場合は、`url`のoriginが`http
 ## SkyBind API
 
 リーダーが表示するページ一覧は、認証なしで取得できます。
+CORSに対応しており、別オリジンのWebページからも直接呼び出せます。
 
 ```http
 GET https://skybind.blue/api/manga/{id}

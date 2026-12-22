@@ -53,7 +53,7 @@ https://tohu-sand.com/blog/2025-12-23/
 
 ## Development
 
-Requirements: Node.js 22, npm
+Requirements: Node.js 22.13 or later, npm
 
 ```sh
 npm install

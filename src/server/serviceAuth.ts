@@ -6,7 +6,12 @@ import { secp256k1 } from '@noble/curves/secp256k1.js'
 import { base58 } from '@scure/base'
 import { HTTPException } from 'hono/http-exception'
 import { SERVICE_AUTH_AUD } from '../shared/comicRecord'
-import { DID_DOC_CACHE_MAX, fetchDidDocument, type DidDocument } from './did'
+import {
+  DID_DOC_CACHE_MAX,
+  DidUnavailableError,
+  fetchDidDocument,
+  type DidDocument,
+} from './did'
 
 const CLOCK_SKEW_SECONDS = 60
 // Allow headroom beyond the spec's recommended 60 seconds for slow uploads.
@@ -16,7 +21,10 @@ const JTI_RETENTION_SECONDS = MAX_TOKEN_LIFETIME_SECONDS + CLOCK_SKEW_SECONDS
 
 // Limit forced DID fetches triggered by invalid signatures.
 const FORCE_REFETCH_COOLDOWN_MS = 60 * 1000
-const forcedRefetchAt = new Map<string, number>()
+const forcedRefetches = new Map<string, { at: number; unavailable: boolean }>()
+
+// Supported keys encode to 49 characters; base58 decoding time is quadratic.
+const MAX_MULTIBASE_LENGTH = 64
 
 const b64urlToBytes = (value: string): Uint8Array => {
   if (!/^[A-Za-z0-9_-]*$/.test(value)) {
@@ -44,7 +52,7 @@ const decodeJsonSegment = (segment: string): Record<string, unknown> => {
 const parseSigningKey = (
   multibase: string,
 ): { curve: 'ES256K' | 'ES256'; key: Uint8Array } => {
-  if (!multibase.startsWith('z')) {
+  if (!multibase.startsWith('z') || multibase.length > MAX_MULTIBASE_LENGTH) {
     throw new Error('署名鍵の形式が不正です。')
   }
   const bytes = base58.decode(multibase.slice(1))
@@ -92,7 +100,7 @@ const verifySignature = (
   return verifier.verify(signature, msgHash, key, { prehash: false })
 }
 
-export type VerifiedServiceJwt = {
+type VerifiedServiceJwt = {
   did: string
   jti: string
   expiresAt: number
@@ -180,17 +188,23 @@ export const verifyServiceJwt = async (
   }
   // A cached key may predate rotation; refresh at most once per cooldown.
   if (!valid && fromCache) {
-    const lastForced = forcedRefetchAt.get(iss) ?? 0
-    if (Date.now() - lastForced > FORCE_REFETCH_COOLDOWN_MS) {
-      if (forcedRefetchAt.size >= DID_DOC_CACHE_MAX) {
-        const oldest = forcedRefetchAt.keys().next().value
+    const lastForced = forcedRefetches.get(iss)
+    if (Date.now() - (lastForced?.at ?? 0) > FORCE_REFETCH_COOLDOWN_MS) {
+      if (forcedRefetches.size >= DID_DOC_CACHE_MAX) {
+        const oldest = forcedRefetches.keys().next().value
         if (oldest) {
-          forcedRefetchAt.delete(oldest)
+          forcedRefetches.delete(oldest)
         }
       }
-      forcedRefetchAt.set(iss, Date.now())
-      const fresh = await fetchDidDocument(iss, { force: true })
+      const attempt = { at: Date.now(), unavailable: false }
+      forcedRefetches.set(iss, attempt)
+      const fresh = await fetchDidDocument(iss, { force: true }).catch((err) => {
+        attempt.unavailable = err instanceof DidUnavailableError
+        throw err
+      })
       valid = verifySignature(fresh.doc, iss, header.alg, msgHash, signature)
+    } else if (lastForced?.unavailable) {
+      throw new DidUnavailableError('DIDの解決に失敗しました。')
     }
   }
   if (!valid) {
@@ -241,6 +255,11 @@ export const requireServiceAuth = async (
     )
   } catch (err) {
     console.error('service auth verification failed:', err)
+    if (err instanceof DidUnavailableError) {
+      throw new HTTPException(503, {
+        message: '認証情報を確認できませんでした。時間をおいて再試行してください。',
+      })
+    }
     throw new HTTPException(401, {
       message: '認証に失敗しました。ログインし直してください。',
     })
